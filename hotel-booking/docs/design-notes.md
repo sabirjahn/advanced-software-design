@@ -61,3 +61,16 @@ BookingService depends only on two interfaces: IReservationStore and INotificati
 - Tests: 8 passing, plus 3 architecture contracts kept.
 - Demo: the same nine lines as before.
 - Race: still double-books R7.
+
+# P10 design notes
+
+Rejected shapes (each reason is a property of the work, not of a library):
+- Actor: it would serialise bookings per room and move the booking rule out of the database, which ADR-003 decided against.
+- Reactive pipeline: there is only one stage, so built-in backpressure across stages buys nothing.
+- Fork-join: the email is not part of the booking and nobody waits for it, so there is nothing to join.
+- Structured concurrency: it stops work outliving its scope, and this work must outlive the request.
+- Software transactional memory: there is no shared mutable state to compose; the queue is the only shared thing.
+
+Kept: a bounded queue with one worker - one stage, nobody waiting, and a limit is required.
+
+It still cannot survive the process dying. The queue is in memory, so kill -9 loses what is queued and nothing records it; the transactional outbox (P17) fixes that.
