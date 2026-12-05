@@ -74,3 +74,11 @@ Rejected shapes (each reason is a property of the work, not of a library):
 Kept: a bounded queue with one worker - one stage, nobody waiting, and a limit is required.
 
 It still cannot survive the process dying. The queue is in memory, so kill -9 loses what is queued and nothing records it; the transactional outbox (P17) fixes that.
+
+# P11 design notes
+
+- Step 1: the test sends Maya's booking twice with `Idempotency-Key: k-7f3a` and expects the same 201 R101 both times and one reservation; on the P10 app the retry gets 409 Unavailable - for Maya's own room.
+- Step 4: a 23505 duplicate key on `idempotency_keys` now means "this request was seen before": roll back to the savepoint, read the stored row and answer with its reservation instead of booking again.
+- Step 5: the same key with a different hash is a client bug, answered 422 IdempotencyKeyReused - never guessed at.
+- Checked on PostgreSQL with HOTEL_SLOW_STEP=1: two requests with the same key 0.3 s apart. The retry waited on the primary key until the first transaction committed (answered at 1.25 s, the first at 1.24 s); both got 201 R107 and there is one row.
+- A refused booking (409) leaves no key behind: the unit of work rolls back, so the same key may try again.
