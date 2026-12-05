@@ -82,3 +82,9 @@ It still cannot survive the process dying. The queue is in memory, so kill -9 lo
 - Step 5: the same key with a different hash is a client bug, answered 422 IdempotencyKeyReused - never guessed at.
 - Checked on PostgreSQL with HOTEL_SLOW_STEP=1: two requests with the same key 0.3 s apart. The retry waited on the primary key until the first transaction committed (answered at 1.25 s, the first at 1.24 s); both got 201 R107 and there is one row.
 - A refused booking (409) leaves no key behind: the unit of work rolls back, so the same key may try again.
+
+# P12 design notes
+
+- Step 3: the refresh said 404 because the booking was committed on the primary but the read went to the replica, whose replay was paused: it had received R108 (bytes_behind 1680) but not applied it, so it truthfully had no such row. Nothing was broken - the replica was behind. After `pg_wal_replay_resume()` the same read answered 200 from the replica.
+- Step 4: with replay paused, Maya's refresh with the hotel-wrote-at cookie answered 200 from the primary (R109); the same read with no cookie answered 404 from the replica, and so did hers six seconds later, when the cookie had expired.
+- Step 5: the Python sample's replica engine had no connect timeout. On this Windows laptop a refused connection is not reported at once, so the second read after `docker compose stop replica` waited psycopg's default 130 s before falling back. `connect_timeout=2` bounds it at about 4 s (2 s for each of ::1 and 127.0.0.1).
