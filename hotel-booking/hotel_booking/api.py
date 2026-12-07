@@ -29,7 +29,8 @@ from hotel_booking.rooms import Room
 
 # One request's work. P11: the endpoint hands unit_of_work a function; it is called with a
 # BookingService and the idempotency keys, both on ONE transaction, and returns the HTTP answer.
-# The unit of work commits when that answer is 2xx and rolls back otherwise.
+# The unit of work commits when that answer is 2xx and rolls back otherwise. P12b: a booking that
+# took a deposit changed two databases, and the unit of work commits them with two-phase commit.
 Work = Callable[[BookingService, IdempotencyStore], Response]
 UnitOfWork = Callable[[Work], Response]
 
@@ -117,6 +118,11 @@ def to_http(result: BookingResult) -> JSONResponse:
                              "notificationFailed": result.notification_failed}, 201)
     if result.outcome == "Unavailable":
         return problem(409, "Unavailable", "The room is booked for at least one night of this stay.")
+    # P12b: the deposit. Neither answer books anything, and neither takes any money.
+    if result.outcome == "DepositDeclined":
+        return problem(402, "DepositDeclined", "The deposit for this stay could not be taken.")
+    if result.outcome == "PaymentsUnavailable":
+        return problem(503, "NotBooked", "The payments database did not answer, so nothing was booked.")
     return problem(400, "InvalidDates", "checkOut must be after checkIn.")
 
 
