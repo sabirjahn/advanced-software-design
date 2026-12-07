@@ -15,13 +15,15 @@ from hotel_booking.api import CountingReservationStore, Stats, create_app
 from hotel_booking.api_cache import AvailabilityCache
 from hotel_booking.api_reads import READ_FROM_HEADER, ReadAnswer, ReadFrom, ReadYourWrites
 from hotel_booking.api_retry import with_backoff
+from hotel_booking.api_saga import BookingSaga, HotelWork, InMemorySagaLog
 from hotel_booking.notifications import Confirmation
 from hotel_booking.notifications.internal import EmailNotificationSender, QueuedNotificationSender
-from hotel_booking.payments.internal import STARTING_BALANCES, InMemoryPaymentService
+from hotel_booking.payments.internal import STARTING_BALANCES, InMemoryCardCompany
 from hotel_booking.reservations import BookingService, DateRange, Guest, Reservation
 from hotel_booking.reservations.booking import OverlapRejected
 from hotel_booking.reservations.internal import InMemoryIdempotencyStore, InMemoryReservationStore
 from hotel_booking.rooms import Room
+from hotel_booking.rooms.internal import InMemoryFrontDesk
 
 R7 = Room("R7", "Standard")
 R8 = Room("R8", "Deluxe")
@@ -51,7 +53,8 @@ class InMemoryKeyValueStore:
         self._values[key] = str(int(self._values.get(key, "0")) + 1)
 
 
-def new_app(slow_step_seconds: float = 0, replica_is_behind: bool = False, clock=None, payments=None):
+def new_app(slow_step_seconds: float = 0, replica_is_behind: bool = False, clock=None, card=None,
+            after_charge=lambda charge_request: None):
     """The web app with the in-memory stores and cache. Returns the app and the store, so a test can
     count the confirmed reservations afterwards.
 
@@ -59,31 +62,35 @@ def new_app(slow_step_seconds: float = 0, replica_is_behind: bool = False, clock
     replay is paused, as Step 3 pauses the real one. Otherwise the replica is the primary's own
     store: a replica that is never behind, which is what every test before P12 assumes. clock lets a
     test move the read-your-writes window by hand.
-    P12b: payments takes the deposits; a test that looks at the money passes its own. Otherwise the
-    four guests start with the balances of db/payments.sql.
+    P12c: a booking is a saga, on lists in memory. card is the card company; a test that looks at the
+    money passes its own. Otherwise the four guests start with the balances of db/payments.sql.
+    after_charge runs between the charge and saga_runs hearing of it - where a test makes the app die.
     """
     stats = Stats()
     store = InMemoryReservationStore()
     replica = InMemoryReservationStore() if replica_is_behind else store
     keys = InMemoryIdempotencyStore()  # P11: one store for the whole test, as one table serves a whole run
-    if payments is None:
-        payments = InMemoryPaymentService(STARTING_BALANCES)
-    service = BookingService([R7, R8], CountingReservationStore(store, stats), payments, EmailNotificationSender(),
-                             slow_step_seconds=slow_step_seconds)
+    runs = InMemorySagaLog()
+    if card is None:
+        card = InMemoryCardCompany(STARTING_BALANCES)
+    service = BookingService([R7, R8], CountingReservationStore(store, stats), InMemoryFrontDesk(),
+                             EmailNotificationSender(), slow_step_seconds=slow_step_seconds)
+    cache = AvailabilityCache(InMemoryKeyValueStore())
+    # A list in memory has nothing to commit at the end of a step, and nothing to roll back.
+    saga = BookingSaga(lambda work: work(HotelWork(service, keys, runs)), card, after_charge,
+                       rooms_changed=cache.invalidate)
 
     def unit_of_work(work):
-        # A list in memory has nothing to save at the end of a request, and nothing to roll back.
         return work(service, keys)
 
     def reads(wanted, work):
         # A list in memory always answers, so the database asked for is the one that answered.
         source = store if wanted == ReadFrom.PRIMARY else replica
         return ReadAnswer(work(BookingService([R7, R8], CountingReservationStore(source, stats),
-                                              payments, EmailNotificationSender())), wanted)
+                                              InMemoryFrontDesk(), EmailNotificationSender())), wanted)
 
     own_writes = ReadYourWrites(clock or (lambda: datetime.now(timezone.utc)), timedelta(seconds=5))
-    return create_app([R7, R8], unit_of_work, reads, own_writes, stats,
-                      AvailabilityCache(InMemoryKeyValueStore())), store
+    return create_app([R7, R8], saga, unit_of_work, reads, own_writes, stats, cache), store
 
 
 def new_client() -> TestClient:
@@ -348,7 +355,7 @@ class ReadReplicaTests(unittest.TestCase):
         page = client.get("/reservations/R101")
         self.assertEqual(200, page.status_code)
         self.assertEqual('{"id":"R101","room":"R7","checkIn":"2026-11-12","checkOut":"2026-11-14",'
-                         '"status":"Confirmed"}', page.text)
+                         '"status":"Confirmed","specialRequest":null,"version":{}}', page.text)
 
         missing = client.get("/reservations/R999")
         self.assertEqual(404, missing.status_code)
@@ -386,30 +393,93 @@ class ReadReplicaTests(unittest.TestCase):
 
 
 class DepositTests(unittest.TestCase):
-    """P12b: a booking takes 120 EUR a night from the guest's account, or is not made."""
+    """P12b, kept through P12c: a booking takes 120 EUR a night from the guest's card, or is not made.
+    P12c: the deposit is taken by the card company, under the request id c-R<n>."""
 
     def test_a_booking_takes_the_deposit(self) -> None:
-        payments = InMemoryPaymentService(STARTING_BALANCES)
-        client = TestClient(new_app(payments=payments)[0])
+        card = InMemoryCardCompany(STARTING_BALANCES)
+        client = TestClient(new_app(card=card)[0])
 
         booked = client.post("/reservations", json=MAYA)  # R7, 12-14 November: two nights
 
         self.assertEqual(201, booked.status_code)
-        self.assertEqual({"R101": Decimal(240)}, payments.taken)
-        self.assertEqual(Decimal(260), payments.balances["maya@example.com"], "500 - 240")
+        self.assertEqual({"c-R101": ("charge", Decimal(240))}, card.charges)
+        self.assertEqual(Decimal(260), card.balances["maya@example.com"], "500 - 240")
 
     def test_a_declined_deposit_books_nothing(self) -> None:
-        payments = InMemoryPaymentService(STARTING_BALANCES)
-        app, store = new_app(payments=payments)
+        card = InMemoryCardCompany(STARTING_BALANCES)
+        app, store = new_app(card=card)
         client = TestClient(app)
 
-        # Ali has 100 EUR in his account; two nights cost 240.
+        # Ali has 100 EUR on his card; two nights cost 240.
         refused = client.post("/reservations", json=dict(MAYA, guestName="Ali", guestEmail="ali@example.com"))
 
         self.assertEqual(402, refused.status_code)
         self.assertEqual("DepositDeclined", refused.json()["title"])
-        self.assertEqual(0, store.count(), "no booking was saved")
-        self.assertEqual(Decimal(100), payments.balances["ali@example.com"], "and no money was taken")
+        stay = DateRange(date(2026, 11, 12), date(2026, 11, 14))
+        self.assertEqual(0, store.count_confirmed(R7, stay), "the held room was let go")
+        self.assertEqual("Cancelled", store.find("R101").status.value)
+        self.assertEqual(Decimal(100), card.balances["ali@example.com"], "and no money was taken")
+
+
+class CrashForTest(Exception):
+    """Stands in for the app dying after the card company took the money."""
+
+
+class SagaAnswerTests(unittest.TestCase):
+    def test_a_repeat_while_the_booking_is_unfinished_is_told_to_wait(self) -> None:
+        def crash(charge_request: str) -> None:
+            raise CrashForTest(charge_request)
+
+        client = TestClient(new_app(after_charge=crash)[0])
+        with self.assertRaises(CrashForTest):
+            client.post("/reservations", json=MAYA, headers={"Idempotency-Key": "k-7f3a"})
+
+        repeat = client.post("/reservations", json=MAYA, headers={"Idempotency-Key": "k-7f3a"})
+
+        self.assertEqual(409, repeat.status_code)
+        self.assertEqual("BookingInProgress", repeat.json()["title"])
+        self.assertEqual("1", repeat.headers["Retry-After"])
+
+
+def edit_request(client: TestClient, text: str | None, based_on: dict[str, int]):
+    return client.put("/reservations/R101/special-request", json={"specialRequest": text, "basedOn": based_on})
+
+
+class SpecialRequestTests(unittest.TestCase):
+    """P12c Step 5: one counter per machine, compared on every edit."""
+
+    def test_an_edit_based_on_the_stored_version_is_accepted_and_counted(self) -> None:
+        client = new_client()
+        client.post("/reservations", json=MAYA)
+
+        accepted = edit_request(client, "late checkout", {})
+
+        self.assertEqual(200, accepted.status_code)
+        self.assertEqual({"id": "R101", "specialRequest": "late checkout", "version": {"A": 1}}, accepted.json())
+
+    def test_an_edit_based_on_an_older_version_is_refused(self) -> None:
+        client = new_client()
+        client.post("/reservations", json=MAYA)
+        edit_request(client, "late checkout", {})
+
+        stale = edit_request(client, "early check-in", {})  # read before the late checkout was saved
+
+        self.assertEqual(409, stale.status_code)
+        self.assertEqual("VersionStale", stale.json()["title"])
+
+    def test_two_edits_that_never_saw_each_other_are_both_kept(self) -> None:
+        app, store = new_app()
+        client = TestClient(app)
+        client.post("/reservations", json=MAYA)
+        edit_request(client, "late checkout", {})  # machine A: now {"A": 1}
+
+        clash = edit_request(client, "extra bed", {"B": 1})  # the tablet, machine B, offline
+
+        self.assertEqual(409, clash.status_code)
+        self.assertEqual("EditClash", clash.json()["title"])
+        self.assertEqual([("R101", "late checkout", {"A": 1}, "extra bed", {"B": 1})], store.clashes)
+        self.assertEqual("late checkout", client.get("/reservations/R101").json()["specialRequest"])
 
 
 if __name__ == "__main__":

@@ -45,3 +45,9 @@ class IdempotencyStore(Protocol):
         to try again. A rolled-back transaction would also undo the claim - this is the orderly
         case, where nothing crashed and the server simply answered 409."""
         ...
+
+    def release_for(self, reservation_id: str) -> None:
+        """P12c: the saga decided "not booked" after the key was completed - a declined card, a room
+        taken out of service. The key that produced this reservation is freed, so the same request
+        with the same key later is a new attempt (P11's rule for a refusal)."""
+        ...

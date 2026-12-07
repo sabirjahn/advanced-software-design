@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Hotel booking API
-  version: 1.5.0
-  description: Search free rooms, book a room, look at a reservation and cancel it.
+  version: 1.6.0
+  description: Search free rooms, book a room, look at a reservation, change its special request and cancel it.
 servers:
   - url: http://localhost:5080
 paths:
@@ -53,13 +53,14 @@ paths:
     post:
       operationId: reserve
       summary: Book a room for a stay
+      description: A booking is a saga - the room is held (Pending), the deposit of 120 EUR a night is charged by the card company, then the reservation is confirmed. A step after the first that is refused is not rolled back but made amends for - the room is let go and any deposit refunded - so 402, 409 RoomWithdrawn and 503 leave a Cancelled reservation behind, and 409 RoomWithdrawn and 503 can leave a charge and its refund on the guest's statement. Cancelled therefore also means "never confirmed". The confirmation email is written in the same commit as the confirmation and sent afterwards.
       parameters:
         - name: Idempotency-Key
           in: header
           required: false
           schema: { type: string }
           example: k-7f3a
-          description: Made by the client once per booking intention and sent unchanged on every attempt. A repeat with the same key and the same body answers the first 201 again and books nothing; without the header the endpoint behaves as before.
+          description: Made by the client once per booking intention and sent unchanged on every attempt. A repeat with the same key and the same body answers what the first attempt was told and books nothing - or 409 BookingInProgress while that booking is still being made; without the header the endpoint behaves as before. After 402, 409 RoomWithdrawn and 503 the key is freed, so the same request with the same key is a new attempt.
       requestBody:
         required: true
         content:
@@ -68,7 +69,7 @@ paths:
             example: { guestName: Maya, guestEmail: maya@example.com, room: R7, checkIn: "2026-11-12", checkOut: "2026-11-14" }
       responses:
         "201":
-          description: Booked. The id names the new reservation.
+          description: Booked. The id names the new reservation. notificationFailed is always false since 1.6.0 - the confirmation cannot fail apart from the booking.
           headers:
             Set-Cookie:
               description: hotel-wrote-at, for 5 seconds. While a client sends it back, its reads are answered by the primary, so it sees its own change.
@@ -82,13 +83,17 @@ paths:
           description: InvalidRequest when the body is not JSON (or not sent as application/json) or a field is missing, empty or not text; InvalidDates when a date is not a date such as 2026-11-12 or checkOut is not after checkIn; UnknownRoom when the hotel has no such room.
         "409":
           $ref: "#/components/responses/Problem"
-          description: Unavailable when the room is booked for at least one night of the stay.
+          description: Unavailable when the room is booked, or out of service, for at least one night of the stay - refused at once, nothing written and nothing taken. RoomWithdrawn when the room went out of service while the deposit was being taken - the reservation is Cancelled and any deposit taken is being refunded. BookingInProgress, with Retry-After 1, when a repeat with the same Idempotency-Key arrives while its booking is still being made - send it again in a moment.
+          headers:
+            Retry-After:
+              description: Sent with BookingInProgress only - the seconds to wait before sending the same request again.
+              schema: { type: integer, example: 1 }
         "402":
           $ref: "#/components/responses/Problem"
-          description: DepositDeclined when the guest's account cannot pay the deposit, 120 EUR a night. Nothing is booked and nothing is taken.
+          description: DepositDeclined when the card company declined the deposit, 120 EUR a night. Nothing was taken; the held room was let go, so the reservation is Cancelled.
         "503":
           $ref: "#/components/responses/Problem"
-          description: NotBooked when the payments database did not answer, or the two databases could not both promise to commit. Nothing is booked and nothing is taken; the same request can be sent again.
+          description: DepositUnconfirmed when the card company did not answer. Nothing is booked - the reservation is Cancelled - and any deposit it took will be refunded; the same request can be sent again. (NotBooked, 1.5.0's answer, is no longer sent.)
         "422":
           $ref: "#/components/responses/Problem"
           description: IdempotencyKeyReused when the Idempotency-Key was already used for a different request.
@@ -105,7 +110,7 @@ paths:
           example: R101
       responses:
         "200":
-          description: The reservation, Confirmed or Cancelled.
+          description: The reservation - Pending while its booking is being made, Confirmed or Cancelled - with its special request and the version an edit must be based on.
           headers:
             Hotel-Read-From:
               description: The database that answered, primary or replica. Diagnostic, for watching the replica in the lab; it may change, so do not build on it.
@@ -113,7 +118,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ReservationDetails" }
-              example: { id: R101, room: R7, checkIn: "2026-11-12", checkOut: "2026-11-14", status: Confirmed }
+              example: { id: R101, room: R7, checkIn: "2026-11-12", checkOut: "2026-11-14", status: Confirmed, specialRequest: late checkout, version: { A: 1 } }
         "404":
           $ref: "#/components/responses/Problem"
           description: NotFound when the database that answered has no reservation with this id. A replica that is behind answers this for a booking made a moment ago.
@@ -136,6 +141,39 @@ paths:
         "404":
           $ref: "#/components/responses/Problem"
           description: NotFound when there is no confirmed reservation with this id.
+  /reservations/{id}/special-request:
+    put:
+      operationId: changeSpecialRequest
+      summary: Change the guest's special request, based on the version read
+      description: Send the version the change was based on, as GET /reservations/{id} gave it. It is compared with the stored version counter by counter - one counter per machine that ever changed the request. A change that saw exactly what is stored, or more, is applied; one that missed a stored change is refused; two changes that never saw each other are both kept for the front desk, and neither wins.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+          example: R101
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SpecialRequestEdit" }
+            example: { specialRequest: late checkout, basedOn: {} }
+      responses:
+        "200":
+          description: Applied. version is what the next change must be based on. The same change sent again after its answer was lost answers 200 again and changes nothing.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SpecialRequest" }
+              example: { id: R101, specialRequest: late checkout, version: { A: 1 } }
+        "400":
+          $ref: "#/components/responses/Problem"
+          description: InvalidRequest when the body is not specialRequest (text of 1 to 200 characters, or null) and basedOn (machine names and whole numbers from 0 to 2147483647), or when basedOn counts more changes on machine A than machine A made.
+        "404":
+          $ref: "#/components/responses/Problem"
+          description: NotFound when there is no confirmed reservation with this id.
+        "409":
+          $ref: "#/components/responses/Problem"
+          description: VersionStale when the change was based on an older version - read the reservation again, then make the change. EditClash when the change and the stored one were made without seeing each other - both are kept and the front desk decides; the stored request stays until then.
   /stats:
     get:
       operationId: getStats
@@ -193,7 +231,29 @@ components:
         room: { type: string, example: R7 }
         checkIn: { type: string, format: date }
         checkOut: { type: string, format: date }
-        status: { type: string, enum: [Confirmed, Cancelled] }
+        status: { type: string, enum: [Pending, Confirmed, Cancelled] }
+        specialRequest: { type: [string, "null"], example: late checkout }
+        version:
+          type: object
+          additionalProperties: { type: integer, minimum: 0 }
+          description: One counter per machine that changed the special request. {} until the first change.
+          example: { A: 1 }
+    SpecialRequestEdit:
+      type: object
+      required: [specialRequest, basedOn]
+      properties:
+        specialRequest: { type: [string, "null"], minLength: 1, maxLength: 200, description: null removes the request. }
+        basedOn:
+          type: object
+          additionalProperties: { type: integer, minimum: 0, maximum: 2147483647 }
+          description: The version the change was based on.
+    SpecialRequest:
+      type: object
+      required: [id, specialRequest, version]
+      properties:
+        id: { type: string, example: R101 }
+        specialRequest: { type: [string, "null"] }
+        version: { type: object, additionalProperties: { type: integer, minimum: 0 } }
     Stats:
       type: object
       required: [searches, databaseQueries, cacheHits, cacheMisses]
@@ -204,7 +264,7 @@ components:
         cacheMisses: { type: integer, minimum: 0, description: Searches that found no copy and asked PostgreSQL. }
         notificationsAccepted:
           type: integer
-          description: Confirmation emails the queue took.
+          description: Confirmation emails the queue took. Always 0 since 1.6.0 - the queue is gone, and so are the next three.
         notificationsRejected:
           type: integer
           description: Confirmation emails refused because the queue was full. The booking still succeeded.
@@ -220,7 +280,8 @@ components:
       properties:
         title:
           type: string
-          enum: [Unavailable, InvalidDates, UnknownRoom, InvalidRequest, NotFound, IdempotencyKeyReused, DepositDeclined, NotBooked]
+          enum: [Unavailable, InvalidDates, UnknownRoom, InvalidRequest, NotFound, IdempotencyKeyReused, DepositDeclined, NotBooked,
+                 RoomWithdrawn, DepositUnconfirmed, BookingInProgress, VersionStale, EditClash]
           description: The error's name. Clients compare this value; detail is for people. New titles can be added in a later version, so treat a title you do not know as a generic error for its status code.
         status: { type: integer }
         detail: { type: string }

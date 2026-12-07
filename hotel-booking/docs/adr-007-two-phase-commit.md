@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted - P12b.
+Superseded by ADR-008.
 
 ## Context
 

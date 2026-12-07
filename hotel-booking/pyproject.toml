@@ -6,7 +6,11 @@ root_package = "hotel_booking"
 name = "Reservations uses only the public contracts of other modules"
 type = "forbidden"
 source_modules = ["hotel_booking.reservations"]
-forbidden_modules = ["hotel_booking.rooms.internal", "hotel_booking.payments.internal", "hotel_booking.notifications.internal"]
+# P12c: the outbox, the broker and the email service are Notifications' internals too - only main.py
+# wires them. The Reservations module knows only the NotificationSender contract.
+forbidden_modules = ["hotel_booking.rooms.internal", "hotel_booking.payments.internal", "hotel_booking.notifications.internal",
+                     "hotel_booking.notifications.outbox", "hotel_booking.notifications.broker",
+                     "hotel_booking.notifications.email_service"]
 
 [[tool.importlinter.contracts]]
 name = "Rooms does not depend on any other module"

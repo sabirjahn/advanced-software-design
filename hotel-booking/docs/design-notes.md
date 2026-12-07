@@ -98,3 +98,10 @@ It still cannot survive the process dying. The queue is in memory, so kill -9 lo
 - A read never takes a deposit: main.py gives the read path an empty in-memory payment service, so a read never opens the payments database. A cancel opens no payments transaction either - the payments session connects only when a deposit is taken.
 - Step 4: two-phase commit took 64 ms against 28 ms at the median, 2.3 times as long (docs/two-phase-cost.md).
 - Step 5: killed between the phases, the app left booking-R118 and payment-R118 prepared; Omar's overlapping booking waited on `{0}` until both were finished by hand from "R118 commit", then got 409.
+
+# P12c design notes
+
+- If the hotel could keep its own money, I would move "a booking and its deposit" back inside one database: the deposit becomes a row next to the reservation, one transaction books and charges, and Pending, saga_runs, the refunds and the in-tray all go away.
+- Step 1 ran on P12b's app before any P12c code; Steps 2 to 5 ran on the finished P12c app, each on fresh databases (`docker compose down -v`, then `up -d --wait`), with the local override that moves db and replica to 15432 and 15433.
+- Step 4: our docs/requests/nora-r8.json is R8 14-16 November (the course's is 20-22), so the overlapping INSERT used 15-17 November. It was refused by reservations_no_overlap all the same.
+- Step 5: the first live run left the clashes table empty - the unit of work rolled back the 409 together with the row it had written. `keeps_writes` in hotel_booking/api.py now marks an EditClash as an answer whose writes are committed; the in-memory API test could not see this, because a list has no rollback.
