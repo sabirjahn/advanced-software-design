@@ -1,0 +1,6 @@
+P02 synthetic lab output
+child_pid=10292
+parent_pid=7256
+platform=Windows
+cpu_iterations=3631213
+requested_exit_code=0

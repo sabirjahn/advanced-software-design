@@ -1,0 +1,32 @@
+=== run at 2026-12-12T11:09:37
+PARENT: starting child with this Python runtime: C:\Users\Sobirjon\AppData\Local\Programs\Python\Python313\python.exe
+PARENT: child PID is 4744; waiting for it to exit.
+CHILD: started
+CHILD: PID=4744 PPID=17256
+CHILD: platform=Windows Python=3.13.3
+CHILD: CPU phase for 0.75 seconds...
+CHILD: CPU phase complete (3582851 loop iterations).
+CHILD: press Enter to continue and write synthetic lab output: CHILD: wrote synthetic data to output\child-result.txt
+CHILD: exiting with code 7.
+PARENT: wait() returned; child exit code was 7.
+PARENT: non-zero is intentional in this lab; the parent reports it and exits normally.
+PARENT process exit status: 0
+=== inspection of child PID 4744 while it waited for input (PowerShell Get-Process + Get-CimInstance Win32_Process)
+Name=python
+ParentProcessId=17256
+CPU (accumulated seconds)=1.078125
+WorkingSet64 (bytes)=21704704
+VirtualMemorySize64 (bytes)=4426940416
+PrivateMemorySize64 (bytes)=9936896
+Threads=7
+Handles=154
+ThreadWaitReason=Wait/Executive,Wait/EventPairLow,Wait/EventPairLow,Wait/EventPairLow,Wait/UserRequest,Wait/EventPairLow,Wait/EventPairLow
+
+=== output/child-result.txt
+P02 synthetic lab output
+child_pid=4744
+parent_pid=17256
+platform=Windows
+cpu_iterations=3582851
+requested_exit_code=7
+

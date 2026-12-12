@@ -1,0 +1,2754 @@
+P12 · Read replica and read-your-writes
+L06.2 showed a second copy of the data, and the refresh that shows nothing. Today you build it: a PostgreSQL replica beside the hotel database, a measurement of how far behind it runs, a booking page that reads it, and the rule that lets a guest always see her own booking.
+
+Open interactive presentation
+P12 · 1
+
+P12 · A second database, and the guest who cannot find her booking
+P11 made a booking safe to retry. Every request still goes to one PostgreSQL, and most of those requests only read.
+
+Where we are
+Your hotel-booking folder has the P11 project: the app on http://localhost:5080, PostgreSQL and Redis in Docker, 26 green checks, a booking that can be retried with an Idempotency-Key, and five ADRs in docs/.
+
+Why that is a problem now
+What the hotel needs	What the P11 app does
+Searches and booking pages that do not slow the bookings down	Every search that misses the cache, and every booking, goes to the same PostgreSQL. The reads compete with the writes for one server.
+A guest to see her booking the moment she has made it	Today she does, because there is only one copy. The moment reads move to a second copy, that stops being automatic - which is today's main lesson.
+A page where a guest can look at her booking	There is none: the API can book and cancel a reservation, but not show one.
+Where every request goes at the end of today
+After P12: writes go to the primary, reads that may be a moment old go to the replica
+1. book, search, refresh
+2. writes; her reads for 5 s
+3. search: Redis first
+4. each change, mslater
+5. reads that may be a moment old
+cookie: wrote 0.1 s ago
+Maya's phone
+carries a cookieafter she books
+Redis
+search answers,30 s
+App instance
+decides whereeach read goes
+R101 committed
+Primary
+every writeand her reads, 5s
+R101, ms later
+Replica
+every other readread-only
+The replica gets every change a moment after the primary commits it. Most reads go there; a guest who has just booked reads the primary for five seconds.
+
+Read the diagram as text
+Step 1: Maya's phone sends a request: a booking, a search or a refresh of her booking page. Nothing on the phone changes in P12. Step 2: A booking is a write, and **every write goes to the primary**, inside the transaction P11 built. Steps 3 and 4 do not touch this arrow. Step 3: A search asks Redis first, as it has since P08. Only a miss reaches a database. Step 4: The primary sends every committed change to the replica, which replays it a few milliseconds later. Step 1 builds this arrow and Step 2 measures how long it takes. Step 5: Reads that may be a moment old - a search that missed the cache, a booking page - go to the replica, which takes that load off the primary. Step 3 adds this arrow and finds the moment it is wrong. Step 6: Except for a guest who has just written: for five seconds her reads go to the primary instead, along arrow 2. That is Step 4.
+
+Step by step
+One request from Maya's phone, and the two places the app can send it once P12 is built. Each later step of the practice is one of these arrows.
+
+Maya's phone sends a request: a booking, a search or a refresh of her booking page. Nothing on the phone changes in P12.
+
+A booking is a write, and **every write goes to the primary**, inside the transaction P11 built. Steps 3 and 4 do not touch this arrow.
+
+A search asks Redis first, as it has since P08. Only a miss reaches a database.
+
+The primary sends every committed change to the replica, which replays it a few milliseconds later. Step 1 builds this arrow and Step 2 measures how long it takes.
+
+Reads that may be a moment old - a search that missed the cache, a booking page - go to the replica, which takes that load off the primary. Step 3 adds this arrow and finds the moment it is wrong.
+
+Except for a guest who has just written: for five seconds her reads go to the primary instead, along arrow 2. That is Step 4.
+
+Legend
+Phone. A guest using the hotel app. In this diagram: Maya's phone, which carries the hotel-wrote-at cookie after she books.
+App instance. One running copy of the hotel API. In this diagram: Your app on localhost:5080, which decides where each read goes.
+Primary. The database server that takes every write. In this diagram: The db service in docker-compose.yml, on port 5432.
+Replica. A second database server that copies the primary and answers reads only. In this diagram: The replica service in docker-compose.yml, on port 5433.
+Cache. Keeps copies of answers so the database is asked less. In this diagram: Redis, holding search answers for 30 seconds since P08.
+PostgreSQL logo. The product the component runs. In this diagram: Both database servers run PostgreSQL 18 from docker-compose.yml.
+Redis logo. The product the component runs. In this diagram: The cache from P08.
+Solid arrow with a number. A request or a write, in the order of its number. In this diagram: Arrows 1, 2 and 5: the request, the writes, and the reads sent to the replica.
+Dashed arrow. A reply to an earlier request. In this diagram: Arrow 3: the search asks Redis before any database.
+Dotted green arrow. Data sent on without waiting for an answer. In this diagram: Arrow 4: every change, sent on to the replica without the primary waiting for it.
+Badge above an icon. What that component holds or shows at this step. In this diagram: What each component holds at that step.
+Moving dot. A message travelling during the current step. In this diagram: The dot runs along the arrow being sent in this step.
+Today's plan
+Step	What you do	What it adds to the project folder
+1 · Add the replica	A second PostgreSQL in docker-compose.yml that copies the first, and the line that lets it in	docker-compose.yml, db/pg_hba.conf, one line in db/init.sql
+2 · Measure how far behind	Read the lag quiet and under a burst of writes, and see which number lies	docs/replica-lag.md
+3 · Read from the replica	A booking page that reads the replica, a test that fails, and the empty refresh reproduced by pausing the replica	GET /reservations/{id}, a second database connection, one failing test
+4 · Her own reads go to the primary	A cookie after every write, and a router that sends that guest to the primary for five seconds	ReadYourWrites, three more tests, 30 green
+5 · When a machine stops	Stop the replica; then make every booking wait for it and stop it again	Two lines in docs/replica-lag.md
+6 · Write ADR-006	Which reads may be a moment old, which may not, and what the window costs	docs/adr-006-read-replica.md
+How you work today
+Work in pairs on one laptop, in the hotel-booking folder from P11, in the same language as before. Swap who types at every new step.
+
+You need Docker Desktop running, your editor, and three terminals in the hotel-booking folder: one for the app, one for psql, one for curl.exe and the tests. Docker downloads nothing new: the replica is the same postgres:18 image.
+
+If you missed P11: download the P11 runnable code in your language from the P11 lesson page and start from that.
+
+Your turn · open your project
+Start Docker Desktop and wait until it says "Engine running".
+Open your hotel-booking folder in your editor, and open three terminals in the same folder.
+Run docker compose up -d, then your P11 checks: 26 green (Python: 23 tests, then "Contracts: 3 kept").
+Open docs/adr-005-idempotent-booking.md and read its Consequences section once more. Today adds a sixth ADR.
+Open docs/design-notes.md and add a new heading at the bottom: # P12 design notes
+When you finish, you have: Docker running, your P11 project open with 26 green checks, and a "P12 design notes" heading.
+
+Expanded explanation
+P12 · 2
+
+Step 1 · Add the replica
+A second PostgreSQL in docker-compose.yml, a line that lets it in, and a bookmark that keeps it from falling off the end of the log.
+
+What happens when you start it
+Step 1: the replica copies the whole database once, then replays every change after it
+replays it: R101 is here too
+1. first start: send me everything
+2. every table, then every change
+3. INSERT R101, COMMIT
+4. committed
+5. the change that added R101
+6. INSERT on the replica
+7. ERROR: read-only transaction
+App instance
+localhost:5080
+R101 committed
+Primary
+takes every write
+R101 ✓
+Replica
+started by docker compose
+pg_basebackup copies everything on the replica's first start. From then on the primary streams each committed change, and the replica refuses writes of its own.
+
+Read the diagram as text
+Step 1: On its first start the replica has an empty disk. It connects to the primary with `pg_basebackup` - as a **replication** connection, which is why db/pg_hba.conf needs its new line. Step 2: The primary sends a copy of every table as it is at that moment, and from then on every change after it. The replica runs in standby mode, replaying those changes. The replication slot in db/init.sql makes the primary keep any change the replica has not received yet. Step 3: Your app books a room exactly as before: on the primary, in one transaction. Step 4: The primary answers as soon as the change is safe on **its own** disk. It does not wait for the replica. Step 5: Then it sends the change on. This arrow is dotted because nobody waits for it - which is why the replica can be behind. Step 6: The replica replays the change, a few milliseconds after the primary committed it. Now both hold R101. Step 7: Anything that tries to write on the replica - your app, psql, a test - is sent away. Step 8: `cannot execute INSERT in a read-only transaction`. That is the third check of Step 1: a replica that accepted writes would soon disagree with its primary.
+
+Step by step
+What `docker compose up -d` does once the replica service is in docker-compose.yml, and what happens to the next booking.
+
+On its first start the replica has an empty disk. It connects to the primary with `pg_basebackup` - as a **replication** connection, which is why db/pg_hba.conf needs its new line.
+
+The primary sends a copy of every table as it is at that moment, and from then on every change after it. The replica runs in standby mode, replaying those changes. The replication slot in db/init.sql makes the primary keep any change the replica has not received yet.
+
+Your app books a room exactly as before: on the primary, in one transaction.
+
+The primary answers as soon as the change is safe on **its own** disk. It does not wait for the replica.
+
+Then it sends the change on. This arrow is dotted because nobody waits for it - which is why the replica can be behind.
+
+The replica replays the change, a few milliseconds after the primary committed it. Now both hold R101.
+
+Anything that tries to write on the replica - your app, psql, a test - is sent away.
+
+`cannot execute INSERT in a read-only transaction`. That is the third check of Step 1: a replica that accepted writes would soon disagree with its primary.
+
+Legend
+App instance. One running copy of the hotel API. In this diagram: Your app, writing to the primary.
+Primary. The database server that takes every write. In this diagram: The db service: every booking is written here.
+Replica. A second database server that copies the primary and answers reads only. In this diagram: The replica service: a copy that answers reads only.
+PostgreSQL logo. The product the component runs. In this diagram: Both database servers run PostgreSQL 18 from docker-compose.yml.
+Solid arrow with a number. A request or a write, in the order of its number. In this diagram: Arrows 1, 3 and 7: the replica asking for the data, the booking, and a write the replica refuses.
+Dashed arrow. A reply to an earlier request. In this diagram: Arrows 2, 4 and 8: the copy and the stream, the commit, and the refusal.
+Dotted green arrow. Data sent on without waiting for an answer. In this diagram: Arrow 5: the change for R101, sent on without the primary waiting.
+Dashed vertical line. Time for one component, running downwards. In this diagram: Time runs downwards. Lower on a line is later.
+Folded note. What is true at that moment. In this diagram: The replica replaying the change.
+Badge above an icon. What that component holds or shows at this step. In this diagram: What each database holds at that step.
+Moving dot. A message travelling during the current step. In this diagram: The dot runs along the arrow being sent in this step.
+The three files you change
+File	What changes	Why
+docker-compose.yml	A new replica service on port 5433, and a command on db	The replica copies db once with pg_basebackup, then follows it. db is told to read its access rules from your file and to keep at most 1 GB of log for a stopped replica.
+db/pg_hba.conf (new)	Three access rules	A replica asks for the replication stream, which PostgreSQL's default rules do not allow. The third line does.
+db/init.sql	One line at the end	A replication slot: the primary keeps every change the replica has not received yet.
+Completed example: docker-compose.yml
+The db and cache services are as before, with two additions to db: the command line and the pg_hba.conf volume. $$PGDATA is written with two dollar signs so Docker Compose passes a single $ to the shell.
+
+docker-compose.yml
+# The hotel booking app's database, its replica and the cache. Start: docker compose up -d   Stop: docker compose down
+services:
+  db:
+    image: postgres:18
+    # P12: pg_hba.conf lets the replica in; the slot keeps at most 1 GB of changes for a stopped replica.
+    command: postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_slot_wal_keep_size=1GB
+    environment:
+      POSTGRES_DB: hotel
+      POSTGRES_USER: hotel
+      POSTGRES_PASSWORD: hotel       # for your laptop only
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro   # runs once, on the first start
+      - ./db/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro          # P12: who may connect, and how
+      - hotel-data:/var/lib/postgresql                          # the data survives a restart
+
+  # P12: a second PostgreSQL that copies every change db makes, and answers reads only.
+  replica:
+    image: postgres:18
+    user: postgres
+    environment:
+      PGPASSWORD: hotel
+    command:
+      - bash
+      - -c
+      - |
+        # The first start only: copy the whole database from db, then keep following it.
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          until pg_basebackup -h db -U hotel -D "$$PGDATA" -R -X stream -S replica --checkpoint=fast; do
+            echo "waiting for db..."; rm -rf "$$PGDATA"; sleep 1
+          done
+        fi
+        exec postgres
+    ports:
+      - "5433:5432"
+    depends_on:
+      - db
+    healthcheck:
+      test: pg_isready -U hotel -d hotel
+      interval: 1s
+      retries: 120
+    volumes:
+      - replica-data:/var/lib/postgresql
+
+  cache:
+    image: redis:8
+    ports:
+      - "6379:6379"                  # P08: copies of search answers, nothing that must survive
+
+volumes:
+  hotel-data:
+  replica-data:
+Completed example: db/pg_hba.conf, and the line for db/init.sql
+db/pg_hba.conf, then the end of db/init.sql
+# P12: who may connect to the primary, and how. PostgreSQL reads it top to bottom; the first match wins.
+# TYPE  DATABASE     USER   ADDRESS  METHOD
+local   all          all             trust           # inside the container: the setup scripts
+host    all          all    all      scram-sha-256   # the app, psql and the tests, with the password
+host    replication  hotel  all      scram-sha-256   # the replica, asking for the stream of changes
+
+-- at the end of db/init.sql:
+-- P12 Step 1: the replica's place in the primary's memory. The primary keeps every change the
+-- replica has not received yet, so a replica that was stopped for a while can catch up again.
+SELECT pg_create_physical_replication_slot('replica');
+Completed example: the three checks
+The replica is streaming, it is a replica, and it refuses to write.
+
+Your three checks, and what they print
+docker compose exec db psql -U hotel -d hotel -c "SELECT client_addr, state, sync_state FROM pg_stat_replication;"
+ client_addr |   state   | sync_state
+-------------+-----------+------------
+ 172.21.0.4  | streaming | async
+(1 row)
+
+docker compose exec replica psql -U hotel -d hotel -c "SELECT pg_is_in_recovery();"
+ pg_is_in_recovery
+-------------------
+ t
+(1 row)
+
+docker compose exec replica psql -U hotel -d hotel -c "INSERT INTO rooms VALUES ('R9', 'Suite');"
+ERROR:  cannot execute INSERT in a read-only transaction
+Your turn · start the replica
+Replace your docker-compose.yml with the one above.
+Create db/pg_hba.conf with the three lines above.
+Add the replication-slot line at the end of db/init.sql.
+Recreate the database so init.sql runs again: docker compose down -v, then docker compose up -d --wait.
+Run the three checks above. You should see streaming | async, then t, then the read-only error.
+Run docker compose logs replica and find the line started streaming WAL from primary.
+Run your checks: still 26 green - nothing in the app has changed.
+When you finish, you have: A replica on port 5433 that streams from the primary and refuses writes, and 26 green checks.
+
+Expanded explanation
+P12 · 3
+
+Step 2 · Measure how far behind
+Before deciding which reads may go to the replica, find out how old its answers can be - quiet, and under a burst of writes.
+
+Two numbers, two questions
+Column	What it answers	When it misleads
+bytes_behind	How much log the replica has not applied right now.	Never: it is a distance between two positions in the same log.
+replay_lag	How long the last change the replica confirmed took to be applied.	Straight after a burst: it still shows the quiet figure, because nothing new has been confirmed yet.
+Completed example: the measurement
+Paste this into psql on the primary. The burst writes 200 000 rows in one statement; the table is dropped at the end.
+
+In psql on the primary
+-- Run in psql on the primary: docker compose exec db psql -U hotel -d hotel
+-- 1. Nothing is happening.
+SELECT replay_lag, pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS bytes_behind FROM pg_stat_replication;
+
+-- 2. A burst: two hundred thousand rows in one statement.
+CREATE TABLE lag_test (id int, note text);
+INSERT INTO lag_test SELECT g, repeat('x', 100) FROM generate_series(1, 200000) g;
+
+-- 3. Straight away, then one second later.
+SELECT replay_lag, pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS bytes_behind FROM pg_stat_replication;
+SELECT pg_sleep(1);
+SELECT replay_lag, pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS bytes_behind FROM pg_stat_replication;
+
+DROP TABLE lag_test;
+Completed example: what it printed on the course laptop
+Quiet, straight after the burst, one second later
+-- 1. Nothing is happening
+   replay_lag    | bytes_behind
+-----------------+--------------
+ 00:00:00.001971 |            0
+
+-- 3. Straight after the burst
+   replay_lag    | bytes_behind
+-----------------+--------------
+ 00:00:00.002645 |     32102352
+
+-- 3. One second later
+   replay_lag    | bytes_behind
+-----------------+--------------
+ 00:00:00.091568 |            0
+Three bursts, timed until the replica had the last row
+Measured on the course laptop, primary and replica on one machine. Yours will differ; the pattern will not: a few milliseconds when quiet, around a hundred after a large burst.
+
+Run	Time
+1	96 ms
+2	52 ms
+3	105 ms
+Completed example: docs/replica-lag.md
+docs/replica-lag.md
+# How far behind the replica runs
+
+Measured on my laptop, PostgreSQL 18 in Docker, one replica on the same machine.
+
+| Moment | replay_lag | bytes_behind |
+| --- | --- | --- |
+| Nothing happening | 2 ms | 0 |
+| Straight after inserting 200 000 rows | 3 ms (old) | 32 102 352 |
+| One second later | 92 ms | 0 |
+
+Three bursts took 96, 52 and 105 ms until the replica had the last row.
+
+Straight after the burst, replay_lag still showed the last quiet measurement:
+it is the lag of the last change the replica confirmed, not of the change it
+is still applying. bytes_behind is the honest number at that moment.
+
+So a read sent to the replica within about 100 ms of a large write can miss
+it, and a read within a millisecond or two of a single booking can too.
+Your turn · measure your replica
+Open psql on the primary: docker compose exec db psql -U hotel -d hotel.
+Run part 1 of the measurement and note both numbers. An empty replay_lag means the replica has caught up and nothing has been written for a while.
+Run parts 2 and 3. Note what each column says straight after the burst, and one second later.
+Run the burst twice more and note the one-second-later replay_lag each time.
+Create docs/replica-lag.md with your own table, in the shape of the completed example.
+Add one line under it: which of the two columns you would trust right after a large write, and why.
+When you finish, you have: docs/replica-lag.md with your three measurements and one sentence about which number to trust.
+
+Expanded explanation
+P12 · 4
+
+Step 3 · Read from the replica, and see the empty refresh
+A booking page that reads the replica, the test that proves what is wrong with it, and the same bug live on your laptop.
+
+What goes wrong
+Step 3: Maya books, refreshes, and her booking page says it does not exist
+1. POST maya-r7.json
+2. INSERT R101, COMMIT
+3. 201 R101
+4. the change for R101
+5. GET /reservations/R101
+6. SELECT R101
+7. no such row
+8. 404 · read from: replica
+404 for R101
+Maya's phone
+App instance
+localhost:5080
+R101 ✓
+Primary
+R101 not yet
+Replica
+replay paused
+The booking is committed on the primary. The refresh goes to the replica, which has not replayed it yet - Step 3 pauses its replay to make that moment last.
+
+Read the diagram as text
+Step 1: Maya books R7 for 12–14 November. Step 2: The app writes the booking to the primary and commits. The booking is real and safe. Step 3: 201, reservation R101. Maya's phone shows "booked". Step 4: The primary sends the change on, exactly as in Step 1. The replica receives it but does not apply it - normally for a few milliseconds, today for as long as replay is paused. `bytes_behind` on the primary is no longer 0. Step 5: Maya opens her booking page. Step 6: A booking page may be a moment old, so the app reads it from the replica. Step 7: The replica answers truthfully about the rows it has: there is no R101. **Nothing is broken** - it is behind. Step 8: 404, "There is no reservation R101", with `Hotel-Read-From: replica`. Her booking exists, and her own phone tells her it does not. That is Step 3's failing test, live.
+
+Step by step
+The replica's replay is paused with `pg_wal_replay_pause()`, so the few milliseconds a real replica is behind last as long as you need to look at them.
+
+Maya books R7 for 12–14 November.
+
+The app writes the booking to the primary and commits. The booking is real and safe.
+
+201, reservation R101. Maya's phone shows "booked".
+
+The primary sends the change on, exactly as in Step 1. The replica receives it but does not apply it - normally for a few milliseconds, today for as long as replay is paused. `bytes_behind` on the primary is no longer 0.
+
+Maya opens her booking page.
+
+A booking page may be a moment old, so the app reads it from the replica.
+
+The replica answers truthfully about the rows it has: there is no R101. **Nothing is broken** - it is behind.
+
+404, "There is no reservation R101", with `Hotel-Read-From: replica`. Her booking exists, and her own phone tells her it does not. That is Step 3's failing test, live.
+
+Legend
+Phone. A guest using the hotel app. In this diagram: Maya's phone - in Step 3, curl.exe and your test play it.
+App instance. One running copy of the hotel API. In this diagram: Your app, which in Step 3 sends every read to the replica.
+Primary. The database server that takes every write. In this diagram: The primary, which has R101 from arrow 2 on.
+Replica. A second database server that copies the primary and answers reads only. In this diagram: The replica, with its replay paused.
+PostgreSQL logo. The product the component runs. In this diagram: Both database servers run PostgreSQL 18 from docker-compose.yml.
+Solid arrow with a number. A request or a write, in the order of its number. In this diagram: Arrows 1, 2, 6 and 7: the booking, its INSERT, the refresh and its SELECT.
+Dashed arrow. A reply to an earlier request. In this diagram: Arrows 3, 8 and 9: the 201, the empty answer, and the 404.
+Dotted green arrow. Data sent on without waiting for an answer. In this diagram: Arrow 4: the change, sent on to the replica.
+Dashed vertical line. Time for one component, running downwards. In this diagram: Time runs downwards. Lower on a line is later.
+Badge above an icon. What that component holds or shows at this step. In this diagram: What the phone shows and what each database holds: the replica has received R101 but not replayed it.
+Moving dot. A message travelling during the current step. In this diagram: The dot runs along the arrow being sent in this step.
+What you add
+Piece	What it does
+GET /reservations/{id}	Answers one reservation as JSON - the guest's booking page - or 404 NotFound. It uses the store's existing find-by-id, so no new SQL.
+A second database connection	To the replica on HOTEL_REPLICA_PORT (default 5433), with the same user and password.
+A reads function	Runs one read on the database it is asked for. No transaction, nothing to save. If the replica is stopped or refuses the connection, it asks the primary instead.
+The Hotel-Read-From header	replica or primary: which database answered. A search that Redis answered has none.
+The search	On a cache miss, it now reads through the same function.
+Completed example: the booking page
+In Step 3, ask for the replica every time: where this code asks the router (ownWrites.Choose(...) in C#), pass "the replica" instead. Step 4 puts the router there.
+
+The booking page
+C#
+// P12: one reservation - the guest's booking page. It reads the replica, except for a guest who
+// has just written: she reads the primary, which certainly has her booking.
+app.MapGet("/reservations/{id}", (HttpContext http, string id) =>
+    Answered(http.Response, reads(ownWrites.Choose(http.Request), service => service.FindReservation(id) is { } found
+        ? Results.Json(new
+        {
+            id = found.Id,
+            room = found.Room.Number,
+            checkIn = found.Stay.CheckIn,
+            checkOut = found.Stay.CheckOut,
+            status = found.Status.ToString(),
+        })
+        : Problem(404, "NotFound", $"There is no reservation {id}."))));
+Python
+# P12: one reservation - the guest's booking page. It reads the replica, except for a guest who
+# has just written: she reads the primary, which certainly has her booking.
+@app.get("/reservations/{reservation_id}")
+def read_reservation(request: Request, reservation_id: str) -> Response:
+    def find(service: BookingService) -> JSONResponse:
+        found = service.find_reservation(reservation_id)
+        if found is None:
+            return problem(404, "NotFound", f"There is no reservation {reservation_id}.")
+        return JSONResponse({"id": found.id, "room": found.room.number,
+                             "checkIn": found.stay.check_in.isoformat(),
+                             "checkOut": found.stay.check_out.isoformat(), "status": found.status.value})
+
+    return answered(reads(own_writes.choose(request), find))
+Java
+// P12: one reservation - the guest's booking page. It reads the replica, except for a guest who
+// has just written: she reads the primary, which certainly has her booking.
+@GetMapping("/reservations/{id}")
+public ResponseEntity<?> findReservation(@PathVariable String id, HttpServletRequest request, HttpServletResponse response) {
+    return answered(response, reads.run(ownWrites.choose(request), service -> {
+        Reservation found = service.findReservation(id);
+        if (found == null) return problem(404, "NotFound", "There is no reservation " + id + ".");
+        return ResponseEntity.ok(new ReservationJson(found.id(), found.room().number(),
+            found.stay().checkIn().toString(), found.stay().checkOut().toString(),
+            found.status() == ReservationStatus.CONFIRMED ? "Confirmed" : "Cancelled"));
+    }));
+}
+Go
+// P12: one reservation - the guest's booking page. It reads the replica, except for a guest who
+// has just written: she reads the primary, which certainly has her booking.
+mux.HandleFunc("GET /reservations/{id}", func(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	read, err := reads(ownWrites.Choose(r), func(service *reservations.BookingService) (Answer, error) {
+		found := service.FindReservation(id)
+		if found == nil {
+			return problemAnswer(http.StatusNotFound, "NotFound", fmt.Sprintf("There is no reservation %s.", id)), nil
+		}
+		return jsonAnswer(http.StatusOK, bookingPageJSON{
+			ID: found.ID, Room: found.Room.Number, CheckIn: found.Stay.CheckIn.Format("2006-01-02"),
+			CheckOut: found.Stay.CheckOut.Format("2006-01-02"), Status: string(found.Status),
+		}), nil
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	answered(w, read)
+})
+JavaScript
+// P12: one reservation - the guest's booking page. It reads the replica, except for a guest who
+// has just written: she reads the primary, which certainly has her booking.
+app.get('/reservations/:id', async (request, response) => {
+  const { id } = request.params;
+  answered(response, await reads(ownWrites.choose(request), async service => {
+    const found = await service.findReservation(id);
+    if (!found) return problemAnswer(404, 'NotFound', `There is no reservation ${id}.`);
+    return jsonAnswer(200, {
+      id: found.id, room: found.room.number, checkIn: day(found.stay.checkIn), checkOut: day(found.stay.checkOut), status: found.status,
+    });
+  }));
+});
+Dart
+// P12: one reservation - the guest's booking page. It reads the replica, except for a guest who
+// has just written: she reads the primary, which certainly has her booking.
+router.get('/reservations/<id>', (Request request, String id) async {
+  return answered(await reads(ownWrites.choose(request), (service) async {
+    final found = await service.findReservation(id);
+    if (found == null) return problem(404, 'NotFound', 'There is no reservation $id.');
+    return json(200, {
+      'id': found.id,
+      'room': found.room.number,
+      'checkIn': day(found.stay.checkIn),
+      'checkOut': day(found.stay.checkOut),
+      'status': found.status == ReservationStatus.confirmed ? 'Confirmed' : 'Cancelled',
+    });
+  }));
+});
+Completed example: the second connection, and the reads function
+Your wiring file
+C#
+// P12: the same tables on the replica. A second factory rather than a second registration,
+// because the container holds one factory per DbContext type.
+var replicaDatabases = new PooledDbContextFactory<ReservationsDb>(
+    new DbContextOptionsBuilder<ReservationsDb>().UseNpgsql(replicaConnection).Options);
+// P12: how long a guest's own reads stay on the primary after she writes. It must be far longer
+// than the lag you measured in Step 2; HOTEL_READ_YOUR_WRITES_SECONDS changes it.
+var ownWrites = new ReadYourWrites(TimeProvider.System,
+    TimeSpan.FromSeconds(double.Parse(Environment.GetEnvironmentVariable("HOTEL_READ_YOUR_WRITES_SECONDS") ?? "5", CultureInfo.InvariantCulture)));
+
+// P12: one read, on the database the API asked for. No transaction and nothing to save: a read
+// changes nothing. If the replica fails to answer - stopped, restarting, refusing connections - the read
+// is asked again on the primary, which always has the answer, and Hotel-Read-From says so.
+ReadAnswer Reads(ReadFrom wanted, Func<BookingService, IResult> work)
+{
+    if (wanted == ReadFrom.Replica)
+    {
+        try
+        {
+            return new ReadAnswer(ReadOn(replicaDatabases, work), ReadFrom.Replica);
+        }
+        catch (Exception error) when (CameFromPostgres(error))
+        {
+            Console.WriteLine($"The replica did not answer ({error.GetBaseException().Message}); reading from the primary.");
+        }
+    }
+    return new ReadAnswer(ReadOn(databases, work), ReadFrom.Primary);
+}
+
+IResult ReadOn(IDbContextFactory<ReservationsDb> factory, Func<BookingService, IResult> work)
+{
+    using var db = factory.CreateDbContext();
+    var store = new PostgresReservationStore(db, rooms);
+    return work(new BookingService(rooms, new CountingReservationStore(store, stats), notifications));
+}
+Python
+# P12: the same tables on the replica, through a second engine: one engine is one database.
+replica = create_engine(f"postgresql+psycopg://hotel:hotel@localhost:{os.getenv('HOTEL_REPLICA_PORT', '5433')}/hotel")
+# P12: how long a guest's own reads stay on the primary after she writes. It must be far longer
+# than the lag you measured in Step 2; HOTEL_READ_YOUR_WRITES_SECONDS changes it.
+own_writes = ReadYourWrites(lambda: datetime.now(timezone.utc),
+                            timedelta(seconds=int(os.getenv("HOTEL_READ_YOUR_WRITES_SECONDS", "5"))))
+
+# P12: one read, on the database the API asked for. No transaction is committed and nothing is
+# saved: a read changes nothing. If the replica fails to answer - stopped, restarting,
+# refusing connections - the read is asked again on the primary, which always has the answer, and
+# Hotel-Read-From says so.
+def reads(wanted: ReadFrom, work: Callable[[BookingService], Response]) -> ReadAnswer:
+    if wanted == ReadFrom.REPLICA:
+        try:
+            return ReadAnswer(read_on(replica, work), ReadFrom.REPLICA)
+        except OperationalError as error:
+            # SQLAlchemy's OperationalError is what psycopg raises for a database that cannot be
+            # reached or stops mid-query. Anything else is a bug and is not caught. psycopg's
+            # message spans several lines, so it is folded into one.
+            print(f"The replica did not answer ({' '.join(str(error.orig).split())}); reading from the primary.")
+    return ReadAnswer(read_on(engine, work), ReadFrom.PRIMARY)
+
+def read_on(database: Engine, work: Callable[[BookingService], Response]) -> Response:
+    # Closing the session ends the read's implicit transaction without saving anything.
+    with Session(database) as session:
+        store = PostgresReservationStore(session, rooms)
+        return work(BookingService(rooms, CountingReservationStore(store, stats), notifications))
+Java
+// P12: the same tables on the replica (HOTEL_REPLICA_PORT only if 5433 is taken). A pool made
+// here rather than a second DataSource @Bean, because Spring Boot sets up the primary's only
+// while no other DataSource bean exists. It connects on the first read, not now, so the app
+// starts even while the replica is down.
+HikariDataSource replica = new HikariDataSource();
+replica.setPoolName("replica");
+replica.setJdbcUrl("jdbc:postgresql://localhost:" + System.getenv().getOrDefault("HOTEL_REPLICA_PORT", "5433") + "/hotel");
+replica.setUsername("hotel");
+replica.setPassword("hotel");
+// A stopped replica must cost a reader one second before the primary answers, not the
+// thirty a pool waits by default. And the pool keeps no spare connections: one that must
+// keep a minimum goes on reconnecting in the background while the replica is down, waiting
+// longer after each failure, and can still be waiting when the replica is back.
+replica.setConnectionTimeout(1000);
+replica.setMinimumIdle(0);
+// P12: how long a guest's own reads stay on the primary after she writes. It must be far longer
+// than the lag you measured in Step 2; HOTEL_READ_YOUR_WRITES_SECONDS changes it.
+ReadYourWrites ownWrites = new ReadYourWrites(Clock.systemUTC(),
+        Duration.ofSeconds(Integer.parseInt(System.getenv().getOrDefault("HOTEL_READ_YOUR_WRITES_SECONDS", "5"))));
+
+// P12: one read, on one database: a connection from its pool, and a Hibernate session on that
+// connection that knows the same tables. No transaction and nothing to save: a read changes
+// nothing.
+SessionFactory sessions = tables.unwrap(SessionFactory.class);
+BiFunction<DataSource, Function<BookingService, ResponseEntity<?>>, ResponseEntity<?>> readOn = (database, work) -> {
+    Connection connection = DataSourceUtils.getConnection(database);
+    try (Session session = sessions.withOptions().connection(connection).openSession()) {
+        PostgresReservationStore store = new PostgresReservationStore(session, rooms);
+        return work.apply(new BookingService(rooms, new CountingReservationStore(store, stats), notifications));
+    } finally {
+        DataSourceUtils.releaseConnection(connection, database);
+    }
+};
+// The database the API asked for. If the replica fails to answer - stopped, restarting,
+// refusing connections - the read is asked again on the primary, which always has the answer, and
+// Hotel-Read-From says so.
+ReadWork reads = (wanted, work) -> {
+    if (wanted == ReadFrom.REPLICA) {
+        try {
+            return new ReadAnswer(readOn.apply(replica, work), ReadFrom.REPLICA);
+        } catch (DataAccessException | PersistenceException error) {
+            if (!cameFromPostgres(error)) throw error;
+            System.out.println("The replica did not answer ("
+                + NestedExceptionUtils.getMostSpecificCause(error).getMessage() + "); reading from the primary.");
+        }
+    }
+    return new ReadAnswer(readOn.apply(primary, work), ReadFrom.PRIMARY);
+};
+Go
+// P12: the same tables on the replica, through a second pool: one pool is one database. It
+// connects on the first read, not now, so the app starts even while the replica is down; and
+// connect_timeout gives up on opening a connection after one second per attempt. It limits the
+// connect only: a query on a connection that is already open waits as long as the replica does.
+replica, err := pgxpool.New(ctx, "postgres://hotel:hotel@localhost:"+cmp.Or(os.Getenv("HOTEL_REPLICA_PORT"), "5433")+"/hotel?connect_timeout=1")
+if err != nil {
+	log.Fatal(err)
+}
+defer replica.Close()
+// P12: how long a guest's own reads stay on the primary after she writes. It must be far longer
+// than the lag you measured in Step 2; HOTEL_READ_YOUR_WRITES_SECONDS changes it.
+windowSeconds, err := strconv.Atoi(cmp.Or(os.Getenv("HOTEL_READ_YOUR_WRITES_SECONDS"), "5"))
+if err != nil {
+	log.Fatal("HOTEL_READ_YOUR_WRITES_SECONDS must be whole seconds: ", err)
+}
+ownWrites := api.NewReadYourWrites(time.Now, time.Duration(windowSeconds)*time.Second)
+
+// P12: one read, on the database the API asked for. No transaction and nothing to save: a read
+// changes nothing. The store keeps the first query that failed rather than returning it, so the
+// read hands that back, and a replica that did not answer is never taken for "no such booking".
+readOn := func(database *pgxpool.Pool, work func(*reservations.BookingService) (api.Answer, error)) (api.Answer, error) {
+	store := reservations.NewPostgresReservationStore(ctx, database, hotelRooms)
+	answer, err := work(reservations.NewBookingService(hotelRooms, api.NewCountingReservationStore(store, stats), queue, 0))
+	if err != nil {
+		return api.Answer{}, err
+	}
+	return answer, store.Err()
+}
+// If the replica fails to answer - stopped, restarting, refusing connections - the read is asked again on
+// the primary, which always has the answer, and Hotel-Read-From says so.
+reads := func(wanted api.ReadFrom, work func(*reservations.BookingService) (api.Answer, error)) (api.ReadAnswer, error) {
+	if wanted == api.ReadFromReplica {
+		answer, err := readOn(replica, work)
+		if !cameFromPostgres(err) {
+			return api.ReadAnswer{Answer: answer, From: api.ReadFromReplica}, err
+		}
+		// pgx puts one line per address it tried in the message, so it is folded into one.
+		fmt.Printf("The replica did not answer (%s); reading from the primary.\n", strings.Join(strings.Fields(err.Error()), " "))
+	}
+	answer, err := readOn(pool, work)
+	return api.ReadAnswer{Answer: answer, From: api.ReadFromPrimary}, err
+}
+JavaScript
+// P12: the same tables on the replica, through a second pool: one pool is one database. It
+// connects on the first read, not now, so the app starts even while the replica is down. A
+// stopped replica must cost a reader one second at most before the primary answers; without
+// connectionTimeoutMillis the pool would wait for a connection with no limit.
+const replica = new pg.Pool({
+  host: 'localhost', port: Number(process.env.HOTEL_REPLICA_PORT ?? 5433), database: 'hotel', user: 'hotel', password: 'hotel',
+  connectionTimeoutMillis: 1000,
+});
+// When the replica stops, it closes the connections this pool keeps open between reads. The pool
+// has already thrown each one away when it reports it here; with nobody listening, Node.js would
+// end the program. Nothing more to do: the next read opens a new connection, or falls back to the
+// primary and prints the one line that says so, as every language does.
+replica.on('error', () => {});
+// P12: how long a guest's own reads stay on the primary after she writes. It must be far longer
+// than the lag you measured in Step 2; HOTEL_READ_YOUR_WRITES_SECONDS changes it.
+const ownWrites = new ReadYourWrites(Date.now, Number(process.env.HOTEL_READ_YOUR_WRITES_SECONDS ?? 5));
+
+// P12: one read, on the database the API asked for. No transaction and nothing to save: a read
+// changes nothing, so the store is given the pool itself, and each query borrows a connection and
+// hands it straight back. If the replica fails to answer - stopped, restarting, refusing connections - the
+// read is asked again on the primary, which always has the answer, and Hotel-Read-From says so.
+const reads = async (wanted, work) => {
+  if (wanted === ReadFrom.Replica) {
+    try {
+      return { answer: await readOn(replica, work), from: ReadFrom.Replica };
+    } catch (error) {
+      if (!cameFromPostgres(error)) throw error;
+      console.log(`The replica did not answer (${error.message || error.code}); reading from the primary.`);
+    }
+  }
+  return { answer: await readOn(pool, work), from: ReadFrom.Primary };
+};
+
+const readOn = (database, work) =>
+  work(new BookingService(rooms, new CountingReservationStore(new PostgresReservationStore(database, rooms), stats), notifications));
+Dart
+// P12: the same tables on the replica, through a second pool: one pool is one database. It
+// connects on the first read, not now, so the app starts even while the replica is down.
+final replicaPort = int.parse(Platform.environment['HOTEL_REPLICA_PORT'] ?? '5433');
+final replica = Pool.withEndpoints([
+  Endpoint(
+      host: 'localhost',
+      port: replicaPort,
+      database: 'hotel',
+      username: 'hotel',
+      password: 'hotel')
+], settings: PoolSettings(sslMode: SslMode.disable, connectTimeout: const Duration(seconds: 1)));
+// P12: how long a guest's own reads stay on the primary after she writes. It must be far longer
+// than the lag you measured in Step 2; HOTEL_READ_YOUR_WRITES_SECONDS changes it.
+final ownWrites = ReadYourWrites(DateTime.now,
+    Duration(seconds: int.parse(Platform.environment['HOTEL_READ_YOUR_WRITES_SECONDS'] ?? '5')));
+
+// P12: one read, on the database the API asked for. No transaction and nothing to save: a read
+// changes nothing, so the store is given the pool itself, and each query borrows a connection and
+// hands it straight back.
+Future<Response> readOn(
+        Session database, FutureOr<Response> Function(BookingService service) work) async =>
+    work(BookingService(
+        rooms, CountingReservationStore(PostgresReservationStore(database, rooms), stats),
+        notifications));
+
+// If the replica fails to answer - stopped, restarting, refusing connections - the read is asked again on
+// the primary, which always has the answer, and Hotel-Read-From says so.
+Future<ReadAnswer> reads(
+    ReadFrom wanted, FutureOr<Response> Function(BookingService service) work) async {
+  if (wanted == ReadFrom.replica) {
+    try {
+      return ReadAnswer(await readOn(replica, work), ReadFrom.replica);
+    } catch (error) {
+      if (!cameFromPostgres(error)) rethrow;
+      final reason = error is PgException ? error.message : '$error';
+      print('The replica did not answer ($reason); reading from the primary.');
+    }
+  }
+  return ReadAnswer(await readOn(pool, work), ReadFrom.primary);
+}
+Completed example: the test app, with a replica that is behind
+The test app gets a second store for the replica. By default it is the primary's own store - a replica that is never behind, so every older test is unchanged. With the option on, it is a separate store that never receives a write: a replica whose replay is paused.
+
+Your test app
+C#
+// slowStepMs widens the gap between the check and the save, the way HOTEL_SLOW_STEP does for
+// the real app; the store is handed back so a test can count what was actually saved.
+// P12: replicaIsBehind gives the app a replica that never receives a write - a replica whose
+// replay is paused, as Step 3 pauses the real one. Otherwise the replica is the primary's own
+// store: a replica that is never behind, which is what every test before P12 assumes.
+private static async Task<(HttpClient Client, InMemoryReservationStore Store)> NewClientWithStore(
+    int slowStepMs = 0, bool replicaIsBehind = false, TimeProvider? clock = null)
+{
+    var stats = new Stats();
+    var store = new InMemoryReservationStore();
+    var service = new BookingService(Rooms, new CountingReservationStore(store, stats), new EmailNotificationSender(), slowStepMs);
+    var replica = replicaIsBehind
+        ? new BookingService(Rooms, new CountingReservationStore(new InMemoryReservationStore(), stats), new EmailNotificationSender())
+        : service;
+    var builder = WebApplication.CreateBuilder();
+    builder.WebHost.UseTestServer();
+    var app = builder.Build();
+    var keys = new InMemoryIdempotencyStore(); // one store for the whole test, as one table serves a whole run
+    HotelApi.Map(app, Rooms,
+        work => work(service, keys), // a list in memory has nothing to save at the end of a request
+        (wanted, work) => new ReadAnswer(work(wanted == ReadFrom.Primary ? service : replica), wanted),
+        new ReadYourWrites(clock ?? TimeProvider.System, TimeSpan.FromSeconds(5)),
+        stats, new AvailabilityCache(new InMemoryKeyValueStore()));
+    await app.StartAsync();
+    return (app.GetTestClient(), store);
+}
+Python
+def new_app(slow_step_seconds: float = 0, replica_is_behind: bool = False,
+            clock: Callable[[], datetime] | None = None):
+    """One app over one list store, so a test can look at the store afterwards.
+
+    P12: replica_is_behind gives the app a replica that never receives a write - a replica whose
+    replay is paused, as Step 3 pauses the real one. Otherwise the replica is the primary's own
+    store: a replica that is never behind, which is what every test before P12 assumes.
+    """
+    store = InMemoryReservationStore()
+    replica = InMemoryReservationStore() if replica_is_behind else store
+    keys = InMemoryIdempotencyStore()  # one store for the whole test, as one table serves a whole run
+    stats = Stats()
+    rooms = [R7, R8]
+
+    def unit_of_work(work):
+        # A list in memory has nothing to save at the end of a request, and nothing to roll back.
+        return work(BookingService(rooms, CountingReservationStore(store, stats), SilentNotificationSender(),
+                                   slow_step_seconds=slow_step_seconds), keys)
+
+    def reads(wanted, work):
+        # A list in memory always answers, so the database asked for is the one that answered.
+        source = store if wanted == ReadFrom.PRIMARY else replica
+        return ReadAnswer(work(BookingService(rooms, CountingReservationStore(source, stats),
+                                              SilentNotificationSender())), wanted)
+
+    own_writes = ReadYourWrites(clock or (lambda: datetime.now(timezone.utc)), timedelta(seconds=5))
+    app = create_app(rooms, unit_of_work, reads, own_writes, stats, AvailabilityCache(InMemoryKeyValueStore()))
+    return app, store
+Java
+// P12: replicaIsBehind gives the app a replica that never receives a write - a replica whose
+// replay is paused, as Step 3 pauses the real one. Otherwise the replica is the primary's own
+// store: a replica that is never behind, which is what every test before P12 assumes.
+static MockMvc newApp(InMemoryReservationStore store, boolean replicaIsBehind, Clock clock) {
+    Stats stats = new Stats();
+    BookingService service = new BookingService(ROOMS, new CountingReservationStore(store, stats), new EmailNotificationSender());
+    BookingService replica = replicaIsBehind
+        ? new BookingService(ROOMS, new CountingReservationStore(new InMemoryReservationStore(), stats), new EmailNotificationSender())
+        : service;
+    InMemoryIdempotencyStore keys = new InMemoryIdempotencyStore(); // one store for the whole test, as one table serves a whole run
+    return MockMvcBuilders.standaloneSetup(new HotelApi(ROOMS,
+        work -> work.apply(service, keys), // a list in memory has nothing to save at the end of a request
+        (wanted, work) -> new ReadAnswer(work.apply(wanted == ReadFrom.PRIMARY ? service : replica), wanted),
+        new ReadYourWrites(clock, Duration.ofSeconds(5)),
+        stats, new AvailabilityCache(new InMemoryKeyValueStore()))).build();
+}
+Go
+// P12: replicaIsBehind gives the app a replica that never receives a write - a replica whose
+// replay is paused, as Step 3 pauses the real one. Otherwise the replica is the primary's own
+// store: a replica that is never behind, which is what every test before P12 assumes.
+// clock is what the read-your-writes window is measured on.
+func newAppWithReplica(replicaIsBehind bool, clock func() time.Time) (http.Handler, *reservations.InMemoryReservationStore) {
+	hotelRooms := []rooms.Room{{Number: "R7", Type: "Standard"}, {Number: "R8", Type: "Deluxe"}}
+	stats := &Stats{}
+	list := &reservations.InMemoryReservationStore{}
+	store := NewCountingReservationStore(list, stats)
+	service := reservations.NewBookingService(hotelRooms, store, &notifications.EmailNotificationSender{}, 0)
+	replica := service
+	if replicaIsBehind {
+		replica = reservations.NewBookingService(hotelRooms,
+			NewCountingReservationStore(&reservations.InMemoryReservationStore{}, stats), &notifications.EmailNotificationSender{}, 0)
+	}
+	keys := &reservations.InMemoryIdempotencyStore{} // one store for the whole test, as one table serves a whole run
+	return New(hotelRooms,
+		func(work func(*reservations.BookingService, reservations.IdempotencyStore) (Answer, error)) (Answer, error) {
+			return work(service, keys) // a list in memory has nothing to save at the end of a request
+		},
+		func(wanted ReadFrom, work func(*reservations.BookingService) (Answer, error)) (ReadAnswer, error) {
+			// A list in memory always answers, so the database asked for is the one that answered.
+			source := replica
+			if wanted == ReadFromPrimary {
+				source = service
+			}
+			answer, err := work(source)
+			return ReadAnswer{Answer: answer, From: wanted}, err
+		},
+		NewReadYourWrites(clock, 5*time.Second),
+		stats, NewAvailabilityCache(inMemoryKeyValueStore{}), nil), list
+}
+JavaScript
+// slowStepMs widens the gap between the check and the save, the way HOTEL_SLOW_STEP does for the
+// real app; store is handed back so a test can count what was actually saved.
+// P12: replicaIsBehind gives the app a replica that never receives a write - a replica whose replay
+// is paused, as Step 3 pauses the real one. Otherwise the replica is the primary's own store: a
+// replica that is never behind, which is what every test before P12 assumes. now is the clock.
+async function startApp(t, slowStepMs = 0, { replicaIsBehind = false, now = Date.now } = {}) {
+  const stats = new Stats();
+  const store = new InMemoryReservationStore();
+  const service = new BookingService(rooms, new CountingReservationStore(store, stats), new EmailNotificationSender(), slowStepMs);
+  const replica = replicaIsBehind
+    ? new BookingService(rooms, new CountingReservationStore(new InMemoryReservationStore(), stats), new EmailNotificationSender())
+    : service;
+  const cache = new AvailabilityCache(new InMemoryKeyValueStore());
+  const keys = new InMemoryIdempotencyStore(); // one store for the whole test, as one table serves a whole run
+  const server = createApi(rooms,
+    work => work(service, keys), // a list in memory has nothing to save at the end of a request
+    async (wanted, work) => ({ answer: await work(wanted === ReadFrom.Primary ? service : replica), from: wanted }),
+    new ReadYourWrites(now, 5),
+    stats, cache).listen(0, 'localhost');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const send = (method, path, body, headers = {}) => fetch(`http://localhost:${server.address().port}${path}`, {
+    method, body: body && JSON.stringify(body), headers: { 'Content-Type': 'application/json', Connection: 'close', ...headers },
+  });
+  send.store = store;
+  return send;
+}
+Dart
+// P12: replicaIsBehind gives the app a replica that never receives a write - a replica whose replay
+// is paused, as Step 3 pauses the real one. Otherwise the replica is the primary's own store: a
+// replica that is never behind, which is what every test before P12 assumes. now is the clock.
+({Handler handler, InMemoryReservationStore store}) newAppWithStore(
+    {Duration slowStep = Duration.zero, bool replicaIsBehind = false, DateTime Function()? now}) {
+  final stats = Stats();
+  final rows = InMemoryReservationStore();
+  final store = CountingReservationStore(rows, stats);
+  final service = BookingService(rooms, store, EmailNotificationSender(), slowStep: slowStep);
+  final replica = replicaIsBehind
+      ? BookingService(rooms, CountingReservationStore(InMemoryReservationStore(), stats),
+          EmailNotificationSender())
+      : service;
+  // One store for the whole test, as one table serves a whole run.
+  final keys = InMemoryIdempotencyStore();
+  // A list in memory has nothing to save at the end of a request.
+  Future<Response> unitOfWork(
+          FutureOr<Response> Function(BookingService service, IdempotencyStore keys) work) async =>
+      work(service, keys);
+  // A list in memory always answers, so the database asked for is the one that answered.
+  Future<ReadAnswer> reads(
+          ReadFrom wanted, FutureOr<Response> Function(BookingService service) work) async =>
+      ReadAnswer(await work(wanted == ReadFrom.primary ? service : replica), wanted);
+  return (
+    handler: createApi(rooms, unitOfWork, reads,
+        ReadYourWrites(now ?? DateTime.now, const Duration(seconds: 5)), stats,
+        AvailabilityCache(InMemoryKeyValueStore())),
+    store: rows,
+  );
+}
+Completed example: the test that fails today
+It books, then reads the booking with the cookie the booking set. In Step 3 there is no cookie yet and the read goes to the paused replica, so it gets 404 and fails. Its helpers are on the Step 4 page.
+
+Added to your API test file
+C#
+[Fact]
+public async Task A_guest_sees_her_own_booking_while_the_replica_is_behind()
+{
+    var (client, _) = await NewClientWithStore(replicaIsBehind: true);
+    var booked = await client.PostAsJsonAsync("/reservations", Maya);
+
+    var page = await client.SendAsync(Read("/reservations/R101", after: booked));
+
+    Assert.Equal(HttpStatusCode.OK, page.StatusCode); // in Step 3 this is 404: the replica does not have it yet
+    Assert.Equal("primary", AnsweredBy(page));
+}
+Python
+def test_a_guest_sees_her_own_booking_while_the_replica_is_behind(self) -> None:
+    client = TestClient(new_app(replica_is_behind=True)[0])
+    booked = client.post("/reservations", json=MAYA)
+
+    page = read(client, "/reservations/R101", after=booked)
+
+    self.assertEqual(200, page.status_code, "in Step 3 this is 404: the replica does not have it yet")
+    self.assertEqual("primary", answered_by(page))
+Java
+@Test
+void a_guest_sees_her_own_booking_while_the_replica_is_behind() throws Exception {
+    MockMvc app = newApp(new InMemoryReservationStore(), true, Clock.systemUTC());
+    MvcResult booked = app.perform(post("/reservations").contentType(MediaType.APPLICATION_JSON).content(MAYA)).andReturn();
+
+    MvcResult page = app.perform(read("/reservations/R101", booked)).andReturn();
+
+    assertEquals(200, page.getResponse().getStatus()); // in Step 3 this is 404: the replica does not have it yet
+    assertEquals("primary", answeredBy(page));
+}
+Go
+func TestAGuestSeesHerOwnBookingWhileTheReplicaIsBehind(t *testing.T) {
+	app, _ := newAppWithReplica(true, time.Now)
+	booked := send(app, "POST", "/reservations", maya)
+
+	page := read(app, "/reservations/R101", booked)
+
+	expect(t, page, 200, `"id":"R101"`) // in Step 3 this is 404: the replica does not have it yet
+	if from := answeredBy(page); from != "primary" {
+		t.Errorf("answered by %q, want primary", from)
+	}
+}
+JavaScript
+test('a guest sees her own booking while the replica is behind', async t => {
+  const send = await startApp(t, 0, { replicaIsBehind: true });
+  const booked = await send('POST', '/reservations', maya);
+
+  const page = await read(send, '/reservations/R101', booked);
+
+  assert.equal(page.status, 200, 'in Step 3 this is 404: the replica does not have it yet');
+  assert.equal(answeredBy(page), 'primary');
+});
+Dart
+test('a guest sees her own booking while the replica is behind', () async {
+  final app = newAppWithStore(replicaIsBehind: true);
+  final booked = await send(app.handler, 'POST', '/reservations', maya);
+
+  final page = await read(app.handler, '/reservations/R101', after: booked);
+
+  expect(page.statusCode, 200, reason: 'in Step 3 this is 404: the replica does not have it yet');
+  expect(answeredBy(page), 'primary');
+});
+Completed example: the same bug, live
+Pause the replica's replay, book, and read:
+
+Three terminals: psql, then curl.exe
+docker compose exec replica psql -U hotel -d hotel -c "SELECT pg_wal_replay_pause();"
+
+curl.exe -i -X POST http://localhost:5080/reservations -H "Content-Type: application/json" --data "@docs/requests/maya-r7.json"
+HTTP/1.1 201 Created
+Set-Cookie: hotel-wrote-at=1795759482546; max-age=5; path=/; samesite=lax; httponly
+
+{"id":"R101","status":"Confirmed","notificationFailed":false}
+
+curl.exe -i http://localhost:5080/reservations/R101
+HTTP/1.1 404 Not Found
+Hotel-Read-From: replica
+
+{"title":"NotFound","status":404,"detail":"There is no reservation R101."}
+Completed example: resume, and read again
+After resuming
+docker compose exec replica psql -U hotel -d hotel -c "SELECT pg_wal_replay_resume();"
+
+curl.exe -i http://localhost:5080/reservations/R101
+HTTP/1.1 200 OK
+Hotel-Read-From: replica
+
+{"id":"R101","room":"R7","checkIn":"2026-11-12","checkOut":"2026-11-14","status":"Confirmed"}
+Every file P12 changes in your language
+Files P12 adds or changes
+C#
+HotelBooking.Tests/ApiTests.cs
+         CHANGED: four more tests, 26 -> 30
+HotelBooking/Api/HotelApi.cs
+         CHANGED: GET /reservations/{id}; reads go where the router says
+NEW      HotelBooking/Api/ReadYourWrites.cs
+HotelBooking/Program.cs
+         CHANGED: a second connection, to the replica
+HotelBooking/Reservations/BookingService.cs
+         CHANGED: FindReservation, for the booking page
+Python
+hotel_booking/api.py
+         CHANGED: GET /reservations/{id}; reads go where the router says
+NEW      hotel_booking/api_reads.py
+hotel_booking/reservations/booking.py
+         CHANGED: find_reservation, for the booking page
+main.py
+         CHANGED: a second engine, to the replica
+test_api.py
+         CHANGED: four more tests, 23 -> 27
+Java
+src/main/java/hotelbooking/Main.java
+         CHANGED: a second connection pool, to the replica
+src/main/java/hotelbooking/api/HotelApi.java
+         CHANGED: GET /reservations/{id}; reads go where the router says
+NEW      src/main/java/hotelbooking/api/ReadYourWrites.java
+src/main/java/hotelbooking/reservations/BookingService.java
+         CHANGED: findReservation, for the booking page
+src/test/java/hotelbooking/ApiTests.java
+         CHANGED: four more tests, 26 -> 30
+Go
+api/api.go
+         CHANGED: GET /reservations/{id}; reads go where the router says
+api/api_test.go
+         CHANGED: four more tests, 10 -> 14
+NEW      api/read_your_writes.go
+main.go
+         CHANGED: a second connection pool, to the replica
+reservations/booking.go
+         CHANGED: FindReservation, for the booking page
+reservations/internal.go
+         CHANGED: the store also reads through a pool, with no transaction
+JavaScript
+main.js
+         CHANGED: a second connection pool, to the replica
+NEW      src/api-reads.js
+src/api.js
+         CHANGED: GET /reservations/{id}; reads go where the router says
+src/reservations/booking.js
+         CHANGED: findReservation, for the booking page
+test/api.test.js
+         CHANGED: four more tests, 26 -> 30
+Dart
+bin/main.dart
+         CHANGED: a second connection pool, to the replica
+lib/api.dart
+         CHANGED: GET /reservations/{id}; reads go where the router says
+NEW      lib/api_reads.dart
+lib/reservations/src/booking.dart
+         CHANGED: findReservation, for the booking page
+test/api_test.dart
+         CHANGED: four more tests, 26 -> 30
+Your turn · read from the replica
+Work in your own language. The order matters: the test first, then the code.
+
+Add the test app option and the test A_guest_sees_her_own_booking_while_the_replica_is_behind (in your language's naming style), with the helpers from Step 4's page. Add A_booking_can_be_read_back too: book, then GET /reservations/R101 answers the booking; GET /reservations/R999 answers 404.
+Add FindReservation (or your language's name for it) to the booking service: it returns the store's reservation by id.
+Add the second connection, the reads function and the GET /reservations/{id} endpoint, always asking for the replica. Send the search's cache miss through the reads function too.
+Run your checks: A_booking_can_be_read_back passes, and the replica test fails with 404. Everything else stays green.
+Start the app, pause the replica's replay, book docs/requests/maya-r7.json with curl.exe and read R101: 404, Hotel-Read-From: replica. Resume, read again: 200.
+In docs/design-notes.md, write one line: why the refresh said 404 when the booking existed.
+When you finish, you have: A booking page that reads the replica, one failing test, and the empty refresh reproduced and explained.
+
+Expanded explanation
+P12 · 5
+
+Step 4 · Her own reads go to the primary
+A write sets a cookie with its time. For 5 seconds after it, that client's reads go to the primary; everybody else keeps reading the replica.
+
+What the cookie changes
+Step 4: after a write, the same guest reads the primary for five seconds
+cookie 0.1 s old: primary
+1. POST maya-r8.json
+2. INSERT R102, COMMIT
+3. 201 + cookie hotel-wrote-at
+4. GET R102, with the cookie
+5. SELECT R102
+6. R102
+7. 200 · read from: primary
+R102 ✓
+Maya's phone
+App instance
+localhost:5080
+R102 ✓
+Primary
+Replica
+replay paused
+The booking's answer carries a cookie with the time she wrote. While it is younger than five seconds her reads go to the primary; everyone else still reads the replica.
+
+Read the diagram as text
+Step 1: Maya books R8 for 12–14 November. Step 2: The booking is written and committed on the primary - nothing about writes changes in Step 4. Step 3: The 201 now also sets a cookie: `hotel-wrote-at` = the time she wrote, kept for five seconds. Her browser - or curl with `-c` - stores it and sends it back. Step 4: She refreshes her booking page, and the cookie travels with the request. Step 5: The app reads the cookie: she wrote 0.1 seconds ago, inside the five-second window. **So this read goes to the primary.** A request with no cookie, or an older one, still goes to the replica. Step 6: The primary certainly has her booking: it is where she wrote it. Step 7: R102, Confirmed. Step 8: 200, with `Hotel-Read-From: primary`. The replica is still paused and still behind; Maya never finds out. Omar, asking for R102 at the same moment with no cookie, still gets the replica's 404.
+
+Step by step
+The same paused replica as in Step 3. This time the app remembers that Maya has just written.
+
+Maya books R8 for 12–14 November.
+
+The booking is written and committed on the primary - nothing about writes changes in Step 4.
+
+The 201 now also sets a cookie: `hotel-wrote-at` = the time she wrote, kept for five seconds. Her browser - or curl with `-c` - stores it and sends it back.
+
+She refreshes her booking page, and the cookie travels with the request.
+
+The app reads the cookie: she wrote 0.1 seconds ago, inside the five-second window. **So this read goes to the primary.** A request with no cookie, or an older one, still goes to the replica.
+
+The primary certainly has her booking: it is where she wrote it.
+
+R102, Confirmed.
+
+200, with `Hotel-Read-From: primary`. The replica is still paused and still behind; Maya never finds out. Omar, asking for R102 at the same moment with no cookie, still gets the replica's 404.
+
+Legend
+Phone. A guest using the hotel app. In this diagram: Maya's phone, which keeps the cookie and sends it back.
+App instance. One running copy of the hotel API. In this diagram: Your app, which now chooses a database for each read.
+Primary. The database server that takes every write. In this diagram: The primary, where Maya wrote R102.
+Replica. A second database server that copies the primary and answers reads only. In this diagram: The replica, still paused - and not asked this time.
+PostgreSQL logo. The product the component runs. In this diagram: Both database servers run PostgreSQL 18 from docker-compose.yml.
+Solid arrow with a number. A request or a write, in the order of its number. In this diagram: Arrows 1, 2, 4 and 6: the booking, its INSERT, the refresh with the cookie, and the SELECT on the primary.
+Dashed arrow. A reply to an earlier request. In this diagram: Arrows 3, 7 and 8: the 201 with the cookie, the row, and the 200.
+Dashed vertical line. Time for one component, running downwards. In this diagram: Time runs downwards. Lower on a line is later.
+Folded note. What is true at that moment. In this diagram: The app's decision: the cookie is young, so the primary.
+Badge above an icon. What that component holds or shows at this step. In this diagram: What the phone holds and what each database holds.
+Moving dot. A message travelling during the current step. In this diagram: The dot runs along the arrow being sent in this step.
+The rule, read by read
+Read	Cookie younger than the window	No cookie, or older
+GET /reservations/{id}	The primary	The replica
+A search that misses the cache	The primary - and its answer goes into Redis	The replica
+A search that hits the cache	Redis, as since P08 - which may hold what the replica answered a moment ago (ADR-006)	Redis, as since P08
+Anything inside a booking or a cancel	The primary, in its transaction - as before P12	The primary, in its transaction - as before P12
+Why 5 seconds
+The window is a bet that the replica is never further behind than that. A replica restarting after a crash can be; ADR-006 says what then.
+
+What you measured in Step 2	The window	The margin
+About 100 ms after a 200 000-row burst; a few ms for one booking	5 seconds	About fifty times the worst burst
+Completed example: the router
+It reads one cookie and one clock. The clock is passed in, so a test can move time by hand.
+
+The router
+C#
+using System.Globalization;
+using HotelBooking.Reservations;
+
+namespace HotelBooking.Api;
+
+// P12: the two databases a read can go to. The primary takes every write and always has the latest
+// answer; the replica copies the primary a moment later and takes the reads that may be a moment old.
+public enum ReadFrom
+{
+    Replica,
+    Primary,
+}
+
+// What a read answered, and which database actually answered it: the wiring may send a read to the
+// primary when the replica cannot be reached.
+public record ReadAnswer(IResult Result, ReadFrom From);
+
+// Runs one read on the database it was asked for. Program.cs decides what the two databases are.
+public delegate ReadAnswer ReadWork(ReadFrom wanted, Func<BookingService, IResult> work);
+
+// P12: read your own writes. After a guest books or cancels, her reads go to the primary for a few
+// seconds, because the replica may not have her change yet. Everyone else keeps reading the replica.
+//
+// The note lives in a cookie on the guest's side, not in this process: it comes back with her next
+// request to whichever instance answers it, and it ends with her session - open the site on another
+// device and she is a new reader, like everybody else.
+public class ReadYourWrites(TimeProvider clock, TimeSpan window)
+{
+    public const string CookieName = "hotel-wrote-at";
+
+    // The latest time a cookie can name; anything larger is not a time this server wrote.
+    private static readonly long LatestMs = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
+
+    public TimeSpan Window => window;
+
+    // Called after a booking or a cancel has been saved on the primary.
+    public void Remember(HttpResponse response) =>
+        response.Cookies.Append(
+            CookieName,
+            clock.GetUtcNow().ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture),
+            new CookieOptions { MaxAge = window, HttpOnly = true, SameSite = SameSiteMode.Lax, Path = "/" });
+
+    // The primary while her note is younger than the window, the replica otherwise. A note this server
+    // cannot read is no note: the worst a forged cookie can do is send its own reads to the primary.
+    public ReadFrom Choose(HttpRequest request)
+    {
+        if (!request.Cookies.TryGetValue(CookieName, out var text)
+            || !long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var wroteAtMs)
+            || wroteAtMs > LatestMs)
+        {
+            return ReadFrom.Replica;
+        }
+
+        var age = clock.GetUtcNow() - DateTimeOffset.FromUnixTimeMilliseconds(wroteAtMs);
+        return age < window ? ReadFrom.Primary : ReadFrom.Replica;
+    }
+}
+Python
+"""P12: read your own writes. After a guest books or cancels, her reads go to the primary for a few
+seconds, because the replica may not have her change yet. Everyone else keeps reading the replica.
+
+The note lives in a cookie on the guest's side, not in this process: it comes back with her next
+request to whichever instance answers it, and it ends with her session - open the site on another
+device and she is a new reader, like everybody else.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from enum import Enum
+from typing import Callable
+
+from fastapi import Request
+from fastapi.responses import Response
+
+from hotel_booking.reservations import BookingService
+
+COOKIE_NAME = "hotel-wrote-at"
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_ONE_MS = timedelta(milliseconds=1)
+# The latest time a cookie can name; anything larger is not a time this server wrote.
+_LATEST_MS = (datetime.max.replace(tzinfo=timezone.utc) - _EPOCH) // _ONE_MS
+# Digits only, and no more of them than _LATEST_MS has: int() would also take "+5", " 5" and "1_0",
+# and refuse a few thousand digits with an error instead of an answer.
+_WHOLE_MS = re.compile(f"[0-9]{{1,{len(str(_LATEST_MS))}}}")
+
+
+class ReadFrom(Enum):
+    """The two databases a read can go to. The primary takes every write and always has the latest
+    answer; the replica copies the primary a moment later and takes the reads that may be a moment old."""
+
+    REPLICA = "replica"
+    PRIMARY = "primary"
+
+
+@dataclass(frozen=True)
+class ReadAnswer:
+    """What a read answered, and which database actually answered it: the wiring may send a read to
+    the primary when the replica cannot be reached."""
+
+    result: Response
+    read_from: ReadFrom
+
+
+# Runs one read on the database it was asked for. main.py decides what the two databases are.
+ReadWork = Callable[[ReadFrom, Callable[[BookingService], Response]], ReadAnswer]
+
+
+class ReadYourWrites:
+    """Decides where a guest's read goes, from the cookie her last write left behind."""
+
+    def __init__(self, now: Callable[[], datetime], window: timedelta) -> None:
+        self._now = now
+        self.window = window
+
+    def remember(self, response: Response) -> None:
+        """Called after a booking or a cancel has been saved on the primary."""
+        wrote_at_ms = (self._now() - _EPOCH) // _ONE_MS
+        response.set_cookie(COOKIE_NAME, str(wrote_at_ms), max_age=self.window // timedelta(seconds=1),
+                            path="/", samesite="lax", httponly=True)
+
+    def choose(self, request: Request) -> ReadFrom:
+        """The primary while her note is younger than the window, the replica otherwise. A note this
+        server cannot read is no note: the worst a forged cookie can do is send its own reads to the primary."""
+        text = request.cookies.get(COOKIE_NAME)
+        if text is None or not _WHOLE_MS.fullmatch(text) or int(text) > _LATEST_MS:
+            return ReadFrom.REPLICA
+
+        age = self._now() - (_EPOCH + timedelta(milliseconds=int(text)))
+        return ReadFrom.PRIMARY if age < self.window else ReadFrom.REPLICA
+Java
+package hotelbooking.api;
+
+import hotelbooking.reservations.BookingService;
+import jakarta.servlet.http.Cookie;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.function.Function;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.ResponseCookie;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.util.WebUtils;
+
+// P12: read your own writes. After a guest books or cancels, her reads go to the primary for a few
+// seconds, because the replica may not have her change yet. Everyone else keeps reading the replica.
+//
+// The note lives in a cookie on the guest's side, not in this process: it comes back with her next
+// request to whichever instance answers it, and it ends with her session - open the site on another
+// device and she is a new reader, like everybody else.
+public class ReadYourWrites {
+    // P12: the two databases a read can go to. The primary takes every write and always has the
+    // latest answer; the replica copies the primary a moment later and takes the reads that may be
+    // a moment old.
+    public enum ReadFrom { REPLICA, PRIMARY }
+
+    // What a read answered, and which database actually answered it: the wiring may send a read to
+    // the primary when the replica cannot be reached.
+    public record ReadAnswer(ResponseEntity<?> result, ReadFrom from) {}
+
+    // Runs one read on the database it was asked for. Main decides what the two databases are.
+    @FunctionalInterface
+    public interface ReadWork {
+        ReadAnswer run(ReadFrom wanted, Function<BookingService, ResponseEntity<?>> work);
+    }
+
+    public static final String COOKIE_NAME = "hotel-wrote-at";
+
+    private final Clock clock;
+    private final Duration window;
+
+    public ReadYourWrites(Clock clock, Duration window) {
+        this.clock = clock;
+        this.window = window;
+    }
+
+    public Duration window() {
+        return window;
+    }
+
+    // Called after a booking or a cancel has been saved on the primary.
+    public void remember(HttpServletResponse response) {
+        ResponseCookie note = ResponseCookie.from(COOKIE_NAME, String.valueOf(clock.millis()))
+            .maxAge(window).path("/").sameSite("Lax").httpOnly(true).build();
+        response.addHeader(HttpHeaders.SET_COOKIE, note.toString());
+    }
+
+    // The primary while her note is younger than the window, the replica otherwise. A note this
+    // server cannot read is no note: the worst a forged cookie can do is send its own reads to the
+    // primary.
+    public ReadFrom choose(HttpServletRequest request) {
+        Cookie note = WebUtils.getCookie(request, COOKIE_NAME);
+        Long wroteAtMs = note == null ? null : parseMillis(note.getValue());
+        if (wroteAtMs == null) return ReadFrom.REPLICA;
+
+        Duration age = Duration.between(Instant.ofEpochMilli(wroteAtMs), clock.instant());
+        return age.compareTo(window) < 0 ? ReadFrom.PRIMARY : ReadFrom.REPLICA;
+    }
+
+    // A whole number of milliseconds written only in digits, otherwise null. Long.parseLong alone
+    // would also take a sign; a number too large for a long is no time this server wrote.
+    private static Long parseMillis(String text) {
+        if (!text.matches("[0-9]+")) return null;
+        try {
+            return Long.parseLong(text);
+        } catch (NumberFormatException tooLarge) {
+            return null;
+        }
+    }
+}
+Go
+package api
+
+import (
+	"net/http"
+	"strconv"
+	"time"
+
+	"hotelbooking/reservations"
+)
+
+// ReadFrom is one of the two databases a read can go to. P12: the primary takes every write and
+// always has the latest answer; the replica copies the primary a moment later and takes the reads
+// that may be a moment old. Go has no enum keyword: a named string type with two constants does
+// the same job, and the value is what Hotel-Read-From says.
+type ReadFrom string
+
+const (
+	ReadFromReplica ReadFrom = "replica"
+	ReadFromPrimary ReadFrom = "primary"
+)
+
+// ReadAnswer is what a read answered, and which database actually answered it: the wiring may
+// send a read to the primary when the replica cannot be reached.
+type ReadAnswer struct {
+	Answer Answer
+	From   ReadFrom
+}
+
+// ReadWork runs one read on the database it was asked for. main.go decides what the two databases are.
+type ReadWork func(wanted ReadFrom, work func(service *reservations.BookingService) (Answer, error)) (ReadAnswer, error)
+
+// ReadYourWritesCookie is the note a guest carries after she books or cancels.
+const ReadYourWritesCookie = "hotel-wrote-at"
+
+// ReadYourWrites is P12's read-your-writes router. After a guest books or cancels, her reads go
+// to the primary for a few seconds, because the replica may not have her change yet. Everyone else
+// keeps reading the replica.
+//
+// The note lives in a cookie on the guest's side, not in this process: it comes back with her next
+// request to whichever instance answers it, and it ends with her session - open the site on another
+// device and she is a new reader, like everybody else.
+type ReadYourWrites struct {
+	now    func() time.Time
+	window time.Duration
+}
+
+// NewReadYourWrites takes the clock as a function, so a test can move it by hand.
+func NewReadYourWrites(now func() time.Time, window time.Duration) *ReadYourWrites {
+	return &ReadYourWrites{now: now, window: window}
+}
+
+// Remember is called after a booking or a cancel has been saved on the primary, before the answer
+// is written: a cookie set after the status line is never sent.
+func (ownWrites *ReadYourWrites) Remember(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     ReadYourWritesCookie,
+		Value:    strconv.FormatInt(ownWrites.now().UnixMilli(), 10),
+		MaxAge:   int(ownWrites.window / time.Second),
+		Path:     "/",
+		SameSite: http.SameSiteLaxMode,
+		HttpOnly: true,
+	})
+}
+
+// Choose is the primary while her note is younger than the window, the replica otherwise. A note
+// this server cannot read is no note: the worst a forged cookie can do is send its own reads to
+// the primary.
+func (ownWrites *ReadYourWrites) Choose(r *http.Request) ReadFrom {
+	cookie, err := r.Cookie(ReadYourWritesCookie)
+	if err != nil {
+		return ReadFromReplica
+	}
+	// Digits only, and small enough for an int64 of milliseconds: ParseUint refuses a sign.
+	wroteAtMs, err := strconv.ParseUint(cookie.Value, 10, 63)
+	if err != nil {
+		return ReadFromReplica
+	}
+	ageMs := ownWrites.now().UnixMilli() - int64(wroteAtMs)
+	if ageMs < ownWrites.window.Milliseconds() {
+		return ReadFromPrimary
+	}
+	return ReadFromReplica
+}
+JavaScript
+// P12: read your own writes. After a guest books or cancels, her reads go to the primary for a few
+// seconds, because the replica may not have her change yet. Everyone else keeps reading the replica.
+//
+// The note lives in a cookie on the guest's side, not in this process: it comes back with her next
+// request to whichever instance answers it, and it ends with her session - open the site on another
+// device and she is a new reader, like everybody else.
+
+// The two databases a read can go to. The primary takes every write and always has the latest
+// answer; the replica copies the primary a moment later and takes the reads that may be a moment old.
+// The values are what the Hotel-Read-From header says.
+export const ReadFrom = Object.freeze({ Replica: 'replica', Primary: 'primary' });
+
+export const COOKIE_NAME = 'hotel-wrote-at';
+
+// The latest time a cookie can name: the largest a JavaScript Date can hold. Anything larger is not a
+// time this server wrote.
+const LATEST_MS = 8.64e15;
+// Digits only, and no more of them than LATEST_MS has: Number() would also take '', ' 5', '0x1F' and
+// '1e3'.
+const WHOLE_MS = /^[0-9]{1,16}$/;
+
+// The value of one cookie in the Cookie header, or undefined. Express reads cookies only through a
+// middleware this app does not use, and one name is all the router needs.
+function cookieValue(request, name) {
+  for (const pair of (request.get('Cookie') ?? '').split(';')) {
+    const [key, ...value] = pair.split('=');
+    if (key.trim() === name) return value.join('=').trim();
+  }
+  return undefined;
+}
+
+// now() is the clock in milliseconds since 1970 (main.js passes Date.now; a test passes its own), and
+// window is in whole seconds.
+export class ReadYourWrites {
+  #now;
+  #windowSeconds;
+
+  constructor(now, windowSeconds) {
+    this.#now = now;
+    this.#windowSeconds = windowSeconds;
+  }
+
+  // Called after a booking or a cancel has been saved on the primary. The header is written by hand:
+  // Express's response.cookie() would add an Expires date read from its own clock, not this one.
+  remember(response) {
+    response.append('Set-Cookie',
+      `${COOKIE_NAME}=${this.#now()}; Max-Age=${this.#windowSeconds}; Path=/; SameSite=Lax; HttpOnly`);
+  }
+
+  // The primary while her note is younger than the window, the replica otherwise. A note this server
+  // cannot read is no note: the worst a forged cookie can do is send its own reads to the primary.
+  choose(request) {
+    const text = cookieValue(request, COOKIE_NAME);
+    if (text === undefined || !WHOLE_MS.test(text) || Number(text) > LATEST_MS) return ReadFrom.Replica;
+
+    const ageMs = this.#now() - Number(text);
+    return ageMs < this.#windowSeconds * 1000 ? ReadFrom.Primary : ReadFrom.Replica;
+  }
+}
+Dart
+/// P12: read your own writes. After a guest books or cancels, her reads go to the primary for a
+/// few seconds, because the replica may not have her change yet. Everyone else keeps reading the
+/// replica.
+///
+/// The note lives in a cookie on the guest's side, not in this process: it comes back with her
+/// next request to whichever instance answers it, and it ends with her session - open the site on
+/// another device and she is a new reader, like everybody else.
+library;
+
+import 'dart:async';
+
+import 'package:shelf/shelf.dart';
+
+import 'reservations/reservations.dart';
+
+// The two databases a read can go to. The primary takes every write and always has the latest
+// answer; the replica copies the primary a moment later and takes the reads that may be a moment
+// old. The names are what the Hotel-Read-From header says.
+enum ReadFrom { replica, primary }
+
+// What a read answered, and which database actually answered it: the wiring may send a read to the
+// primary when the replica cannot be reached.
+class ReadAnswer {
+  ReadAnswer(this.answer, this.from);
+
+  final Response answer;
+  final ReadFrom from;
+}
+
+// Runs one read on the database it was asked for. bin/main.dart decides what the two databases are.
+typedef ReadWork = Future<ReadAnswer> Function(
+    ReadFrom wanted, FutureOr<Response> Function(BookingService service) work);
+
+const cookieName = 'hotel-wrote-at';
+
+// The latest time a cookie can name: the largest a Dart DateTime can hold. Anything larger is not a
+// time this server wrote.
+const _latestMs = 8640000000000000;
+// Digits only, and no more of them than _latestMs has: int.tryParse would also take '+5', '-0' and
+// '0x1F'.
+final _wholeMs = RegExp(r'^[0-9]{1,16}$');
+
+// The value of one cookie in the Cookie header, or null. shelf does not read cookies, and one name
+// is all the router needs.
+String? _cookieValue(Request request, String name) {
+  for (final pair in (request.headers['cookie'] ?? '').split(';')) {
+    final separator = pair.indexOf('=');
+    if (separator > 0 && pair.substring(0, separator).trim() == name) {
+      return pair.substring(separator + 1).trim();
+    }
+  }
+  return null;
+}
+
+// now is the clock (bin/main.dart passes DateTime.now; a test passes its own), and window is how
+// long her reads stay on the primary, in whole seconds.
+class ReadYourWrites {
+  ReadYourWrites(this._now, this.window);
+
+  final DateTime Function() _now;
+  final Duration window;
+
+  // Called after a booking or a cancel has been saved on the primary. A shelf Response cannot be
+  // changed, so this answers with a copy that carries the cookie.
+  Response remember(Response response) => response.change(headers: {
+        'set-cookie': '$cookieName=${_now().millisecondsSinceEpoch}; '
+            'Max-Age=${window.inSeconds}; Path=/; SameSite=Lax; HttpOnly',
+      });
+
+  // The primary while her note is younger than the window, the replica otherwise. A note this
+  // server cannot read is no note: the worst a forged cookie can do is send its own reads to the
+  // primary.
+  ReadFrom choose(Request request) {
+    final text = _cookieValue(request, cookieName);
+    if (text == null || !_wholeMs.hasMatch(text) || int.parse(text) > _latestMs) {
+      return ReadFrom.replica;
+    }
+
+    final wroteAt = DateTime.fromMillisecondsSinceEpoch(int.parse(text), isUtc: true);
+    final age = _now().difference(wroteAt);
+    return age < window ? ReadFrom.primary : ReadFrom.replica;
+  }
+}
+Completed example: the cookie after a booking
+The same two lines follow a 204 from a cancel: a cancel is a write too.
+
+Your booking endpoint, at the end
+C#
+if (answer is IStatusCodeHttpResult { StatusCode: 201 })
+{
+    cache.Invalidate();             // after the unit of work: the booking is saved in PostgreSQL
+    ownWrites.Remember(response);   // P12: her next reads go to the primary for a while
+}
+return answer;
+Python
+if answer.status_code == 201:
+    cache.invalidate()  # after the unit of work: the booking is saved in PostgreSQL
+    own_writes.remember(answer)  # P12: her next reads go to the primary for a while
+return answer
+Java
+if (answer.getStatusCode().value() == 201) {
+    cache.invalidate();             // after the unit of work: the booking is saved in PostgreSQL
+    ownWrites.remember(response);   // P12: her next reads go to the primary for a while
+}
+return answer;
+Go
+// After the unit of work: the booking is saved in PostgreSQL.
+if answer.Status == http.StatusCreated {
+	if err := cache.Invalidate(); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	ownWrites.Remember(w) // P12: her next reads go to the primary for a while
+}
+writeAnswer(w, answer)
+JavaScript
+if (answer.status === 201) {
+  await cache.invalidate();       // after the unit of work: the booking is saved in PostgreSQL
+  ownWrites.remember(response);   // P12: her next reads go to the primary for a while
+}
+send(response, answer);
+Dart
+if (answer.statusCode == 201) {
+  await cache.invalidate(); // after the unit of work: the booking is saved in PostgreSQL
+  return ownWrites.remember(answer); // P12: her next reads go to the primary for a while
+}
+return answer;
+Completed example: the tests
+A hand-moved clock, a GET that sends the cookie back the way a browser would, then the two tests that prove the router chooses: nobody else is sent to the primary, and the window ends.
+
+Added to your API test file
+C#
+// A clock the test moves by hand, for the read-your-writes window.
+private class TestClock : TimeProvider
+{
+    public DateTimeOffset Now { get; set; } = new(2026, 11, 12, 9, 0, 0, TimeSpan.Zero);
+
+    public override DateTimeOffset GetUtcNow() => Now;
+}
+
+// A GET that sends back the cookie an earlier answer set, the way a browser would.
+private static HttpRequestMessage Read(string path, HttpResponseMessage? after = null)
+{
+    var request = new HttpRequestMessage(HttpMethod.Get, path);
+    if (after is not null && after.Headers.TryGetValues("Set-Cookie", out var cookies))
+    {
+        request.Headers.Add("Cookie", cookies.Select(cookie => cookie.Split(';')[0]));
+    }
+    return request;
+}
+
+private static string AnsweredBy(HttpResponseMessage response) =>
+    response.Headers.GetValues(HotelApi.ReadFromHeader).Single();
+
+[Fact]
+public async Task Someone_who_has_not_written_reads_the_replica()
+{
+    var (client, _) = await NewClientWithStore(replicaIsBehind: true);
+    await client.PostAsJsonAsync("/reservations", Maya);
+
+    // No cookie: Omar, or Maya on her laptop. The replica answers, and it is truthfully behind.
+    var page = await client.GetAsync("/reservations/R101");
+
+    Assert.Equal(HttpStatusCode.NotFound, page.StatusCode);
+    Assert.Equal("replica", AnsweredBy(page));
+}
+
+[Fact]
+public async Task Her_reads_go_back_to_the_replica_when_the_window_ends()
+{
+    var clock = new TestClock();
+    var (client, _) = await NewClientWithStore(replicaIsBehind: true, clock: clock);
+    var booked = await client.PostAsJsonAsync("/reservations", Maya);
+
+    clock.Now += TimeSpan.FromSeconds(4.9);
+    Assert.Equal("primary", AnsweredBy(await client.SendAsync(Read("/reservations/R101", after: booked))));
+
+    clock.Now += TimeSpan.FromSeconds(0.2); // 5.1 s after the booking: the window has ended
+    Assert.Equal("replica", AnsweredBy(await client.SendAsync(Read("/reservations/R101", after: booked))));
+}
+Python
+class TestClock:
+    """A clock the test moves by hand, for the read-your-writes window."""
+
+    def __init__(self) -> None:
+        self.now = datetime(2026, 11, 12, 9, 0, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def read(client: TestClient, path: str, after=None):
+    """A GET that sends back the cookie an earlier answer set, the way a browser would.
+
+    TestClient keeps cookies too, and would send Maya's on every later GET. The jar is emptied
+    first, so the only cookie this GET carries is the one taken from `after`.
+    """
+    client.cookies.clear()
+    cookie = after.headers.get("set-cookie") if after is not None else None
+    return client.get(path, headers={"Cookie": cookie.split(";")[0]} if cookie else {})
+
+
+def answered_by(response) -> str:
+    return response.headers[READ_FROM_HEADER]
+
+def test_someone_who_has_not_written_reads_the_replica(self) -> None:
+    client = TestClient(new_app(replica_is_behind=True)[0])
+    client.post("/reservations", json=MAYA)
+
+    # No cookie: Omar, or Maya on her laptop. The replica answers, and it is truthfully behind.
+    page = read(client, "/reservations/R101")
+
+    self.assertEqual(404, page.status_code)
+    self.assertEqual("replica", answered_by(page))
+
+def test_her_reads_go_back_to_the_replica_when_the_window_ends(self) -> None:
+    clock = TestClock()
+    client = TestClient(new_app(replica_is_behind=True, clock=clock)[0])
+    booked = client.post("/reservations", json=MAYA)
+
+    clock.now += timedelta(seconds=4.9)
+    self.assertEqual("primary", answered_by(read(client, "/reservations/R101", after=booked)))
+
+    clock.now += timedelta(seconds=0.2)  # 5.1 s after the booking: the window has ended
+    self.assertEqual("replica", answered_by(read(client, "/reservations/R101", after=booked)))
+Java
+// A clock the test moves by hand, for the read-your-writes window.
+static class TestClock extends Clock {
+    Instant now = Instant.parse("2026-11-12T09:00:00Z");
+
+    @Override
+    public Instant instant() {
+        return now;
+    }
+
+    @Override
+    public ZoneId getZone() {
+        return ZoneOffset.UTC;
+    }
+
+    @Override
+    public Clock withZone(ZoneId zone) {
+        return this;
+    }
+}
+
+// A GET that sends back the cookies an earlier answer set, the way a browser would. MockMvc
+// reads them from the answer's Set-Cookie header, and sends them as the Cookie header.
+static MockHttpServletRequestBuilder read(String path, MvcResult after) {
+    Cookie[] cookies = after.getResponse().getCookies();
+    return cookies.length == 0 ? get(path) : get(path).cookie(cookies);
+}
+
+static String answeredBy(MvcResult response) {
+    return response.getResponse().getHeader(HotelApi.READ_FROM_HEADER);
+}
+
+@Test
+void someone_who_has_not_written_reads_the_replica() throws Exception {
+    MockMvc app = newApp(new InMemoryReservationStore(), true, Clock.systemUTC());
+    app.perform(post("/reservations").contentType(MediaType.APPLICATION_JSON).content(MAYA));
+
+    // No cookie: Omar, or Maya on her laptop. The replica answers, and it is truthfully behind.
+    MvcResult page = app.perform(get("/reservations/R101")).andReturn();
+
+    assertEquals(404, page.getResponse().getStatus());
+    assertEquals("replica", answeredBy(page));
+}
+
+@Test
+void her_reads_go_back_to_the_replica_when_the_window_ends() throws Exception {
+    TestClock clock = new TestClock();
+    MockMvc app = newApp(new InMemoryReservationStore(), true, clock);
+    MvcResult booked = app.perform(post("/reservations").contentType(MediaType.APPLICATION_JSON).content(MAYA)).andReturn();
+
+    clock.now = clock.now.plusMillis(4900);
+    assertEquals("primary", answeredBy(app.perform(read("/reservations/R101", booked)).andReturn()));
+
+    clock.now = clock.now.plusMillis(200); // 5.1 s after the booking: the window has ended
+    assertEquals("replica", answeredBy(app.perform(read("/reservations/R101", booked)).andReturn()));
+}
+Go
+// testClock is a clock the test moves by hand, for the read-your-writes window.
+type testClock struct {
+	now time.Time
+}
+
+func (clock *testClock) Now() time.Time {
+	return clock.now
+}
+
+// read is a GET that sends back the cookie an earlier answer set, the way a browser would.
+// after is nil for a reader who has written nothing.
+func read(app http.Handler, path string, after *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+	request := httptest.NewRequest("GET", path, nil)
+	if after != nil {
+		for _, cookie := range after.Result().Header.Values("Set-Cookie") {
+			request.Header.Add("Cookie", strings.Split(cookie, ";")[0])
+		}
+	}
+	response := httptest.NewRecorder()
+	app.ServeHTTP(response, request)
+	return response
+}
+
+func answeredBy(response *httptest.ResponseRecorder) string {
+	return response.Header().Get(ReadFromHeader)
+}
+
+func TestSomeoneWhoHasNotWrittenReadsTheReplica(t *testing.T) {
+	app, _ := newAppWithReplica(true, time.Now)
+	send(app, "POST", "/reservations", maya)
+
+	// No cookie: Omar, or Maya on her laptop. The replica answers, and it is truthfully behind.
+	page := read(app, "/reservations/R101", nil)
+
+	expect(t, page, 404, `"title":"NotFound"`)
+	if from := answeredBy(page); from != "replica" {
+		t.Errorf("answered by %q, want replica", from)
+	}
+}
+
+func TestHerReadsGoBackToTheReplicaWhenTheWindowEnds(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, time.November, 12, 9, 0, 0, 0, time.UTC)}
+	app, _ := newAppWithReplica(true, clock.Now)
+	booked := send(app, "POST", "/reservations", maya)
+
+	clock.now = clock.now.Add(4900 * time.Millisecond)
+	if from := answeredBy(read(app, "/reservations/R101", booked)); from != "primary" {
+		t.Errorf("4.9 s after the booking, answered by %q, want primary", from)
+	}
+
+	clock.now = clock.now.Add(200 * time.Millisecond) // 5.1 s after the booking: the window has ended
+	if from := answeredBy(read(app, "/reservations/R101", booked)); from != "replica" {
+		t.Errorf("5.1 s after the booking, answered by %q, want replica", from)
+	}
+}
+JavaScript
+// A clock the test moves by hand, for the read-your-writes window.
+class TestClock {
+  ms = Date.UTC(2026, 10, 12, 9, 0, 0);
+
+  now = () => this.ms;
+}
+
+// A GET that sends back the cookie an earlier answer set, the way a browser would.
+const read = (send, path, after = null) => send('GET', path, undefined, after
+  ? { Cookie: after.headers.getSetCookie().map(cookie => cookie.split(';')[0]).join('; ') }
+  : {});
+
+const answeredBy = response => response.headers.get(READ_FROM_HEADER);
+
+test('someone who has not written reads the replica', async t => {
+  const send = await startApp(t, 0, { replicaIsBehind: true });
+  await send('POST', '/reservations', maya);
+
+  // No cookie: Omar, or Maya on her laptop. The replica answers, and it is truthfully behind.
+  const page = await send('GET', '/reservations/R101');
+
+  assert.equal(page.status, 404);
+  assert.equal(answeredBy(page), 'replica');
+});
+
+test('her reads go back to the replica when the window ends', async t => {
+  const clock = new TestClock();
+  const send = await startApp(t, 0, { replicaIsBehind: true, now: clock.now });
+  const booked = await send('POST', '/reservations', maya);
+
+  clock.ms += 4900;
+  assert.equal(answeredBy(await read(send, '/reservations/R101', booked)), 'primary');
+
+  clock.ms += 200; // 5.1 s after the booking: the window has ended
+  assert.equal(answeredBy(await read(send, '/reservations/R101', booked)), 'replica');
+});
+Dart
+// A clock the test moves by hand, for the read-your-writes window: the app reads it with now, and
+// the test moves it on with move.
+({DateTime Function() now, void Function(Duration by) move}) testClock() {
+  var time = DateTime.utc(2026, 11, 12, 9);
+  return (now: () => time, move: (by) => time = time.add(by));
+}
+
+// A GET that sends back the cookie an earlier answer set, the way a browser would.
+Future<Response> read(Handler app, String path, {Response? after}) {
+  final cookie = after?.headers['set-cookie'];
+  return send(app, 'GET', path, null, {if (cookie != null) 'cookie': cookie.split(';').first});
+}
+
+String? answeredBy(Response response) => response.headers[readFromHeader];
+
+test('someone who has not written reads the replica', () async {
+  final app = newAppWithStore(replicaIsBehind: true);
+  await send(app.handler, 'POST', '/reservations', maya);
+
+  // No cookie: Omar, or Maya on her laptop. The replica answers, and it is truthfully behind.
+  final page = await send(app.handler, 'GET', '/reservations/R101');
+
+  expect(page.statusCode, 404);
+  expect(answeredBy(page), 'replica');
+});
+
+test('her reads go back to the replica when the window ends', () async {
+  final clock = testClock();
+  final app = newAppWithStore(replicaIsBehind: true, now: clock.now);
+  final booked = await send(app.handler, 'POST', '/reservations', maya);
+
+  clock.move(const Duration(milliseconds: 4900));
+  expect(answeredBy(await read(app.handler, '/reservations/R101', after: booked)), 'primary');
+
+  clock.move(const Duration(milliseconds: 200)); // 5.1 s after the booking: the window has ended
+  expect(answeredBy(await read(app.handler, '/reservations/R101', after: booked)), 'replica');
+});
+Completed example: three refreshes against a paused replica
+curl.exe, with -c to keep the cookie and -b to send it
+curl.exe -i -c docs/cookies.txt -X POST http://localhost:5080/reservations -H "Content-Type: application/json" --data "@docs/requests/maya-r8.json"
+HTTP/1.1 201 Created
+Set-Cookie: hotel-wrote-at=1795759499758; max-age=5; path=/; samesite=lax; httponly
+
+{"id":"R102","status":"Confirmed","notificationFailed":false}
+
+# Maya's refresh: curl sends the cookie back, as her browser would
+curl.exe -i -b docs/cookies.txt http://localhost:5080/reservations/R102
+HTTP/1.1 200 OK
+Hotel-Read-From: primary
+
+{"id":"R102","room":"R8","checkIn":"2026-11-12","checkOut":"2026-11-14","status":"Confirmed"}
+
+# Anybody else - or Maya on her laptop: no cookie
+curl.exe -i http://localhost:5080/reservations/R102
+HTTP/1.1 404 Not Found
+Hotel-Read-From: replica
+
+{"title":"NotFound","status":404,"detail":"There is no reservation R102."}
+
+# Maya again, six seconds later: the cookie has expired
+curl.exe -i -b docs/cookies.txt http://localhost:5080/reservations/R102
+HTTP/1.1 404 Not Found
+Hotel-Read-From: replica
+The contract says so too
+docs/openapi.yaml gets the new operation, the header, and the cookie on the two writes. The version goes to 1.4.0.
+
+docs/openapi.yaml
+# docs/openapi.yaml: one new operation, and two headers (version 1.4.0)
+  /reservations/{id}:
+    get:
+      operationId: getReservation
+      summary: One reservation, as the guest's booking page shows it
+      description: Answered by the replica, which may be a moment behind the primary. For 5 seconds after the same client booked or cancelled (the hotel-wrote-at cookie) it is answered by the primary, so a guest always sees her own change. A cancelled reservation answers 200 with status Cancelled here, while DELETE answers it with 404.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+          example: R101
+      responses:
+        "200":
+          description: The reservation, Confirmed or Cancelled.
+          headers:
+            Hotel-Read-From:
+              description: The database that answered, primary or replica. Diagnostic, for watching the replica in the lab; it may change, so do not build on it.
+              schema: { type: string, enum: [primary, replica] }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReservationDetails" }
+              example: { id: R101, room: R7, checkIn: "2026-11-12", checkOut: "2026-11-14", status: Confirmed }
+        "404":
+          $ref: "#/components/responses/Problem"
+          description: NotFound when the database that answered has no reservation with this id. A replica that is behind answers this for a booking made a moment ago.
+# ...and the 201 of POST /reservations and the 204 of DELETE each gain:
+          headers:
+            Set-Cookie:
+              description: hotel-wrote-at, for 5 seconds. While a client sends it back, its reads are answered by the primary, so it sees its own change.
+              schema: { type: string, example: "hotel-wrote-at=1795759482546; max-age=5; path=/; samesite=lax; httponly" }
+Your turn · route her own reads
+Add the router with an injected clock, reading the window from HOTEL_READ_YOUR_WRITES_SECONDS (default 5).
+After a 201 from a booking and a 204 from a cancel, set the cookie.
+In the booking page and the search, ask the router instead of always asking for the replica.
+Add the tests Someone_who_has_not_written_reads_the_replica and Her_reads_go_back_to_the_replica_when_the_window_ends.
+Run your checks: 30 green (Python: 27 tests, then "Contracts: 3 kept"). The Step 3 test now passes.
+Pause the replica, book docs/requests/maya-r8.json with -c docs/cookies.txt, and read R102 with -b docs/cookies.txt and without it. Wait six seconds and read with it again. Resume the replica.
+Add the operation, the header and the cookie to docs/openapi.yaml as in the excerpt, and raise the version to 1.4.0.
+When you finish, you have: Her own reads on the primary for five seconds, everybody else's on the replica, 30 green checks, and the contract at 1.4.0.
+
+Expanded explanation
+P12 · 6
+
+Step 5 · When a machine stops
+Two experiments with one command: stop the replica. First as you built it, then with every booking told to wait for it.
+
+Experiment 1: stop the replica
+Reads fall back to the primary, and bookings never needed the replica.
+
+Your terminals
+docker compose stop replica
+
+curl.exe -i http://localhost:5080/reservations/R101
+HTTP/1.1 200 OK
+Hotel-Read-From: primary
+
+{"id":"R101","room":"R7","checkIn":"2026-11-12","checkOut":"2026-11-14","status":"Confirmed"}
+
+curl.exe -s -o NUL -w "%{http_code} in %{time_total} s" -X POST http://localhost:5080/reservations -H "Content-Type: application/json" --data "@docs/requests/nora-r7.json"
+201 in 0.007701 s
+
+docker compose start replica
+Experiment 2: make every booking wait for the replica, then stop it
+Step 5: when every commit waits for the replica, a stopped replica stops the bookings
+docker compose stop replica
+10 s, no answer
+1. POST ali-r7.json
+2. INSERT R105, COMMIT
+3. the change for R105
+4. started: send what I missed
+5. committed
+6. 201 R105
+no answer
+Ali's phone
+App instance
+localhost:5080
+R105 ✓
+Primary
+waits for the replica
+R105 ✓
+Replica
+With synchronous_commit = remote_apply the primary commits, then waits for the replica to apply the change before it answers. The replica is stopped, so the answer never comes - and the booking is saved anyway.
+
+Read the diagram as text
+Step 1: The replica is stopped. Bookings do not need it - unless the primary has been told to wait for it. Step 2: Ali books R7 for 25–27 November. Step 3: The app inserts R105 and sends COMMIT. The primary writes it to its own disk... Step 4: ...and then must hear from the replica before it answers. The replica is not there, so the COMMIT waits. In `pg_stat_activity` it shows as `SyncRep`, and other sessions cannot see R105 yet: counting Ali's bookings gives 0. Step 5: Ali's phone gets no answer at all. curl.exe gives up after 10 seconds. A statement timeout would not help either: it covers the INSERT, not the wait after COMMIT. Step 6: The replica is started again and asks for everything it missed, R105 included. Step 7: Now the primary confirms the commit. R105 is visible to everyone. Step 8: The app answers 201 - to a phone that stopped listening long ago (the app logs 499, client closed). **Ali has a booking he was never told about.** That is P11's lost reply again, and P11's key is what makes his retry safe.
+
+Step by step
+The primary has been told to wait until the replica has applied each change before confirming it. Then the replica is stopped and Ali books.
+
+The replica is stopped. Bookings do not need it - unless the primary has been told to wait for it.
+
+Ali books R7 for 25–27 November.
+
+The app inserts R105 and sends COMMIT. The primary writes it to its own disk...
+
+...and then must hear from the replica before it answers. The replica is not there, so the COMMIT waits. In `pg_stat_activity` it shows as `SyncRep`, and other sessions cannot see R105 yet: counting Ali's bookings gives 0.
+
+Ali's phone gets no answer at all. curl.exe gives up after 10 seconds. A statement timeout would not help either: it covers the INSERT, not the wait after COMMIT.
+
+The replica is started again and asks for everything it missed, R105 included.
+
+Now the primary confirms the commit. R105 is visible to everyone.
+
+The app answers 201 - to a phone that stopped listening long ago (the app logs 499, client closed). **Ali has a booking he was never told about.** That is P11's lost reply again, and P11's key is what makes his retry safe.
+
+Legend
+Phone. A guest using the hotel app. In this diagram: Ali's phone - curl.exe with --max-time 10 in Step 5.
+App instance. One running copy of the hotel API. In this diagram: Your app, waiting for the primary's COMMIT.
+Primary. The database server that takes every write. In this diagram: The primary, told to wait for the replica before confirming.
+Replica. A second database server that copies the primary and answers reads only. In this diagram: The replica, stopped and then started again.
+PostgreSQL logo. The product the component runs. In this diagram: Both database servers run PostgreSQL 18 from docker-compose.yml.
+Red cross on a lifeline. The component stops at that moment. In this diagram: The replica stops: docker compose stop replica.
+Solid arrow with a number. A request or a write, in the order of its number. In this diagram: Arrows 2, 3 and 7: the booking, its COMMIT, and the replica coming back.
+Dashed arrow. A reply to an earlier request. In this diagram: Arrow 8: the commit confirmed, once the replica has the change.
+Red arrow with a cross. A message that was sent and never arrived. In this diagram: Arrows 4 and 9: the change the stopped replica never received, and the 201 nobody hears.
+Bracket beside a line. A stretch of time one component spends waiting. In this diagram: How long Ali's phone waited before giving up: 10 seconds.
+Grey icon marked "down". The component has stopped and answers nothing. In this diagram: The replica while it is stopped.
+Dashed vertical line. Time for one component, running downwards. In this diagram: Time runs downwards. Lower on a line is later.
+Badge above an icon. What that component holds or shows at this step. In this diagram: What each component holds or shows.
+Moving dot. A message travelling during the current step. In this diagram: The dot runs along the arrow being sent in this step.
+Completed example: turn the wait on
+In psql on the primary
+-- On the primary: commit only once the replica has applied the change.
+ALTER SYSTEM SET synchronous_standby_names = '*';
+ALTER SYSTEM SET synchronous_commit = 'remote_apply';
+SELECT pg_reload_conf();
+SELECT state, sync_state FROM pg_stat_replication;
+   state   | sync_state
+-----------+------------
+ streaming | sync
+Completed example: book, stop the replica, book again
+Your terminals
+curl.exe -s -o NUL -w "%{http_code} in %{time_total} s" -X POST http://localhost:5080/reservations -H "Content-Type: application/json" --data "@docs/requests/nora-r8.json"
+201 in 0.012839 s
+
+curl.exe -i http://localhost:5080/reservations/R104          # no cookie, straight away
+HTTP/1.1 200 OK
+Hotel-Read-From: replica
+
+docker compose stop replica
+
+curl.exe -s -o NUL -w "%{http_code} in %{time_total} s" --max-time 10 -X POST http://localhost:5080/reservations -H "Content-Type: application/json" --data "@docs/requests/ali-r7.json"
+000 in 10.012257 s                       # curl gave up: no answer at all
+
+-- On the primary, while curl was waiting
+SELECT wait_event, state, query FROM pg_stat_activity WHERE wait_event = 'SyncRep';
+ wait_event | state  | query
+------------+--------+--------
+ SyncRep    | active | COMMIT
+SELECT count(*) FROM reservations WHERE guest_name = 'Ali';
+ count
+-------
+     0
+
+docker compose start replica
+SELECT count(*) FROM reservations WHERE guest_name = 'Ali';
+ count
+-------
+     1
+What one single-row commit cost, measured with psql's \timing
+Both servers on one laptop. Between two cities, the wait adds a network round trip to every booking.
+
+Setting	Time per commit
+Do not wait for the replica	1.5 – 2.8 ms
+Wait until the replica has it on disk (on)	3.0 – 5.7 ms
+Wait until the replica has applied it (remote_apply)	3.0 – 3.7 ms
+Completed example: put it back
+In psql on the primary
+-- Back to not waiting, which is how P12 leaves the hotel.
+ALTER SYSTEM RESET synchronous_standby_names;
+ALTER SYSTEM RESET synchronous_commit;
+SELECT pg_reload_conf();
+SELECT sync_state FROM pg_stat_replication;
+ sync_state
+------------
+ async
+Your turn · stop a machine, twice
+Experiment 1: docker compose stop replica, then read R101 with curl.exe: Hotel-Read-From: primary. Book docs/requests/nora-r7.json: 201. Then docker compose start replica.
+Experiment 2: run "turn the wait on" in psql on the primary and check sync_state = sync.
+Book docs/requests/nora-r8.json and read it straight away with no cookie: the replica already has it.
+Stop the replica and book docs/requests/ali-r7.json with --max-time 10: no answer. In psql, count Ali's bookings: 0.
+Start the replica, count again: 1. Then run "put it back" and check sync_state = async.
+In docs/replica-lag.md, add two lines: what stopping the replica did in each experiment.
+When you finish, you have: Two experiments recorded in docs/replica-lag.md, and the primary back to not waiting.
+
+Expanded explanation
+P12 · 7
+
+Step 6 · Write ADR-006
+Record which reads may be a moment old, which may not, and what the five seconds cost.
+
+Completed example
+Yours does not have to match this word for word, but it must name the same things: each read and where it goes, the window and the measurement behind it, the cache consequence, and what you rejected.
+
+docs/adr-006-read-replica.md
+# ADR-006: reads that may be a moment old go to a replica
+
+## Status
+Accepted (P12)
+
+## Context
+The hotel app sends every read and every write to one PostgreSQL. Reads far
+outnumber writes: every booking is preceded by searches, and every booking
+page is refreshed. A second PostgreSQL that copies the first (a replica) can
+take the reads - but it copies a moment later. Measured on the course laptop
+the replica was about 2 ms behind when nothing was happening and up to about
+100 ms behind straight after a burst of 200 000 rows. A guest who books and
+refreshes within that moment is told her booking does not exist.
+
+## Decision
+Writes, and every read inside a write, go to the primary: the pre-check, the
+idempotency key and the INSERT all run in the booking's transaction there.
+
+Reads that may be a moment old go to the replica:
+  - GET /rooms/availability (on a cache miss)
+  - GET /reservations/{id}
+
+Except for a guest who has just written. A booking (201) or a cancel (204)
+sets the cookie hotel-wrote-at; for 5 seconds after it, that client's reads
+go to the primary. 5 s is about fifty times the worst lag measured.
+
+If the replica is stopped, restarting or refusing connections, the read is
+asked again on the primary. Every read answers with Hotel-Read-From: primary or replica.
+
+The primary does not wait for the replica before it confirms a booking
+(asynchronous replication).
+
+## Consequences
+The replica takes every read except those of guests who wrote in the last
+five seconds. A guest always sees her own booking and her own cancel on the
+device she made them from.
+
+Someone else may see the hotel up to the replica's lag behind. A search that
+misses the cache straight after a booking can read the replica before it has
+the booking and put that answer in the cache, where it stays for the cache's
+30 seconds. The guest who acts on it is refused with 409 by the primary's
+exclusion constraint, so the room is never sold twice - she is told late.
+That cached answer reaches the guest who booked too: her search with the
+cookie still asks Redis first. Her booking page is never cached, so it is
+always right.
+
+The promise belongs to the device. Maya on her laptop has no cookie and reads
+the replica like anybody else.
+
+Five seconds is a guess about the future: a replica that falls further behind
+than that (a long burst, a replica restarting) breaks the promise again.
+
+A replica that takes the connection and then never answers - frozen, or
+behind a network that drops packets silently - is not detected. Reads sent
+to it wait, and in Python and Java, where waiting reads hold threads the
+bookings also need, that can stall the bookings too. Limiting that wait is a
+timeout (L06.1); P12 does not add one.
+
+If the primary is lost, bookings the replica had not received yet are lost
+with it: the guest was told they were made. A replica for reads does not
+protect bookings.
+
+## Rejected
+Every read on the primary: correct, and the replica does nothing.
+
+Waiting for the replica before confirming (synchronous_commit = remote_apply):
+no read is ever stale, but every booking waits for a second machine, and while
+the replica is down no booking is confirmed at all - Step 5 shows the booking
+waiting with no answer, and then saved without the guest being told.
+
+Remembering the guest's last write position (the LSN) and using the replica
+only once it has replayed that far: precise, and no window to guess. It needs
+a query to the replica on every read and the position carried in the cookie;
+worth it when five seconds is too long or too short to be safe.
+What a reader needs from it next term
+Section	The question it answers
+Context	Why add a replica at all, and how far behind did it measure?
+Decision	Which reads go where, precisely enough to re-implement - including the window and the fallback.
+Consequences	Who may see the hotel behind, how long the cache can keep a stale search, what a device change does, and what the replica does not protect.
+Rejected	Every read on the primary, waiting for the replica on every commit, and remembering each guest's log position - with what each costs.
+Your turn · write the ADR
+Create docs/adr-006-read-replica.md.
+Write the Context with your own numbers from docs/replica-lag.md.
+Write the Decision as a list: each read, and which server answers it.
+Write the Consequences, including the 30-second cache consequence and the lost-primary one.
+Write Rejected, with at least the synchronous option and what Step 5 showed it costs.
+When you finish, you have: docs/adr-006-read-replica.md with Context, Decision, Consequences and Rejected sections.
+
+Expanded explanation
+P12 · 8
+
+Check your project and see what comes next
+Everything you built today, and where it goes next.
+
+Check your project
+Check	How
+The replica streams	pg_stat_replication on the primary shows streaming | async.
+A guest sees her own booking	With replay paused, a read with the booking's cookie answers 200 from the primary.
+Everybody else reads the replica	The same read with no cookie answers from the replica - 404 while it is paused.
+The window ends	After 5 seconds, the cookie no longer sends the read to the primary.
+A stopped replica does not stop the app	Reads answer from the primary; bookings carry on.
+The primary does not wait for the replica	sync_state = async after Step 5.
+docs/replica-lag.md and docs/adr-006-read-replica.md exist	With your measurements, the two experiments, and the four ADR sections.
+Completed example: your folder at the end of P12
+hotel-booking folder
+C#
+hotel-booking/   end of P12
+├── db/
+│   ├── init.sql   CHANGED: the replication slot
+│   └── pg_hba.conf   NEW: lets the replica in
+├── docs/
+│   ├── requests/
+│   │   ├── ali-r7.json
+│   │   ├── maya-r7.json
+│   │   ├── maya-r8.json
+│   │   ├── nora-r7.json
+│   │   ├── nora-r8.json
+│   │   ├── omar-r7.json
+│   │   └── omar-r8.json
+│   ├── adr-001-modular-monolith.md
+│   ├── adr-002-cache-availability.md
+│   ├── adr-003-booking-concurrency.md
+│   ├── adr-004-notification-concurrency.md
+│   ├── adr-005-idempotent-booking.md
+│   ├── adr-006-read-replica.md   NEW: which reads may be a moment old
+│   ├── api-check.md
+│   ├── cache-experiment.md
+│   ├── capacity.md
+│   ├── contexts.md
+│   ├── design-notes.md
+│   ├── diagrams.drawio
+│   ├── interleaving.md
+│   ├── l04-notes.md
+│   ├── openapi.yaml   CHANGED: GET /reservations/{id}, 1.4.0
+│   ├── quality-scenarios.md
+│   ├── queue-trace.md
+│   ├── replica-lag.md   NEW: what you measured
+│   └── requirements.md
+├── HotelBooking/
+│   ├── Api/
+│   │   ├── AvailabilityCache.cs
+│   │   ├── HotelApi.cs   CHANGED: GET /reservations/{id}; reads go where the router says
+│   │   ├── ReadYourWrites.cs   NEW
+│   │   ├── Retry.cs
+│   │   └── Stats.cs
+│   ├── Notifications/
+│   │   ├── Internal/
+│   │   │   ├── EmailNotificationSender.cs
+│   │   │   ├── QueuedNotificationSender.cs
+│   │   │   └── SmsNotificationSender.cs
+│   │   ├── Confirmation.cs
+│   │   ├── INotificationSender.cs
+│   │   └── NotificationCounts.cs
+│   ├── Payments/
+│   │   ├── Internal/
+│   │   │   └── SimulatedPaymentService.cs
+│   │   ├── IPaymentService.cs
+│   │   └── PaymentStatus.cs
+│   ├── Reservations/
+│   │   ├── Internal/
+│   │   │   ├── InMemoryIdempotencyStore.cs
+│   │   │   ├── InMemoryReservationStore.cs
+│   │   │   ├── PostgresIdempotencyStore.cs
+│   │   │   └── PostgresReservationStore.cs
+│   │   ├── BookingResult.cs
+│   │   ├── BookingService.cs   CHANGED: FindReservation, for the booking page
+│   │   ├── DateRange.cs
+│   │   ├── Guest.cs
+│   │   ├── IIdempotencyStore.cs
+│   │   ├── IReservationStore.cs
+│   │   ├── OverlapRejectedException.cs
+│   │   ├── Reservation.cs
+│   │   └── ReservationStatus.cs
+│   ├── Rooms/
+│   │   ├── Internal/
+│   │   │   ├── InMemoryRoomCatalog.cs
+│   │   │   └── PostgresRoomCatalog.cs
+│   │   ├── IRoomCatalog.cs
+│   │   └── Room.cs
+│   ├── HotelBooking.csproj
+│   └── Program.cs   CHANGED: a second connection, to the replica
+├── HotelBooking.Tests/
+│   ├── ApiTests.cs   CHANGED: four more tests, 26 -> 30
+│   ├── ArchitectureTests.cs
+│   ├── BookingServiceTests.cs
+│   └── HotelBooking.Tests.csproj
+├── tools/
+│   ├── burst.cs
+│   ├── measure.cs
+│   └── race-http.cs
+└── docker-compose.yml   CHANGED: the replica
+Python
+hotel-booking/   end of P12
+├── db/
+│   ├── init.sql   CHANGED: the replication slot
+│   └── pg_hba.conf   NEW: lets the replica in
+├── docs/
+│   ├── requests/
+│   │   ├── ali-r7.json
+│   │   ├── maya-r7.json
+│   │   ├── maya-r8.json
+│   │   ├── nora-r7.json
+│   │   ├── nora-r8.json
+│   │   ├── omar-r7.json
+│   │   └── omar-r8.json
+│   ├── adr-001-modular-monolith.md
+│   ├── adr-002-cache-availability.md
+│   ├── adr-003-booking-concurrency.md
+│   ├── adr-004-notification-concurrency.md
+│   ├── adr-005-idempotent-booking.md
+│   ├── adr-006-read-replica.md   NEW: which reads may be a moment old
+│   ├── api-check.md
+│   ├── cache-experiment.md
+│   ├── capacity.md
+│   ├── contexts.md
+│   ├── design-notes.md
+│   ├── diagrams.drawio
+│   ├── interleaving.md
+│   ├── l04-notes.md
+│   ├── openapi.yaml   CHANGED: GET /reservations/{id}, 1.4.0
+│   ├── quality-scenarios.md
+│   ├── queue-trace.md
+│   ├── replica-lag.md   NEW: what you measured
+│   └── requirements.md
+├── hotel_booking/
+│   ├── notifications/
+│   │   ├── __init__.py
+│   │   └── internal.py
+│   ├── payments/
+│   │   ├── __init__.py
+│   │   └── internal.py
+│   ├── reservations/
+│   │   ├── __init__.py
+│   │   ├── booking.py   CHANGED: find_reservation, for the booking page
+│   │   ├── domain.py
+│   │   ├── idempotency.py
+│   │   └── internal.py
+│   ├── rooms/
+│   │   ├── __init__.py
+│   │   ├── catalog.py
+│   │   └── internal.py
+│   ├── __init__.py
+│   ├── api_cache.py
+│   ├── api_reads.py   NEW
+│   ├── api_retry.py
+│   └── api.py   CHANGED: GET /reservations/{id}; reads go where the router says
+├── tools/
+│   ├── burst.py
+│   ├── measure.py
+│   └── race_http.py
+├── docker-compose.yml   CHANGED: the replica
+├── main.py   CHANGED: a second engine, to the replica
+├── pyproject.toml
+├── requirements.txt
+├── test_api.py   CHANGED: four more tests, 23 -> 27
+└── test_booking_service.py
+Java
+hotel-booking/   end of P12
+├── db/
+│   ├── init.sql   CHANGED: the replication slot
+│   └── pg_hba.conf   NEW: lets the replica in
+├── docs/
+│   ├── requests/
+│   │   ├── ali-r7.json
+│   │   ├── maya-r7.json
+│   │   ├── maya-r8.json
+│   │   ├── nora-r7.json
+│   │   ├── nora-r8.json
+│   │   ├── omar-r7.json
+│   │   └── omar-r8.json
+│   ├── adr-001-modular-monolith.md
+│   ├── adr-002-cache-availability.md
+│   ├── adr-003-booking-concurrency.md
+│   ├── adr-004-notification-concurrency.md
+│   ├── adr-005-idempotent-booking.md
+│   ├── adr-006-read-replica.md   NEW: which reads may be a moment old
+│   ├── api-check.md
+│   ├── cache-experiment.md
+│   ├── capacity.md
+│   ├── contexts.md
+│   ├── design-notes.md
+│   ├── diagrams.drawio
+│   ├── interleaving.md
+│   ├── l04-notes.md
+│   ├── openapi.yaml   CHANGED: GET /reservations/{id}, 1.4.0
+│   ├── quality-scenarios.md
+│   ├── queue-trace.md
+│   ├── replica-lag.md   NEW: what you measured
+│   └── requirements.md
+├── src/
+│   ├── main/
+│   │   ├── java/
+│   │   │   └── hotelbooking/
+│   │   │       ├── api/
+│   │   │       │   ├── AvailabilityCache.java
+│   │   │       │   ├── CountingReservationStore.java
+│   │   │       │   ├── HotelApi.java   CHANGED: GET /reservations/{id}; reads go where the router says
+│   │   │       │   ├── ReadYourWrites.java   NEW
+│   │   │       │   ├── Retry.java
+│   │   │       │   └── Stats.java
+│   │   │       ├── notifications/
+│   │   │       │   ├── internal/
+│   │   │       │   │   ├── EmailNotificationSender.java
+│   │   │       │   │   ├── QueuedNotificationSender.java
+│   │   │       │   │   └── SmsNotificationSender.java
+│   │   │       │   ├── Confirmation.java
+│   │   │       │   ├── CountingNotificationSender.java
+│   │   │       │   ├── NotificationCounts.java
+│   │   │       │   └── NotificationSender.java
+│   │   │       ├── payments/
+│   │   │       │   ├── internal/
+│   │   │       │   │   └── SimulatedPaymentService.java
+│   │   │       │   ├── PaymentService.java
+│   │   │       │   └── PaymentStatus.java
+│   │   │       ├── reservations/
+│   │   │       │   ├── internal/
+│   │   │       │   │   ├── InMemoryIdempotencyStore.java
+│   │   │       │   │   ├── InMemoryReservationStore.java
+│   │   │       │   │   ├── PostgresIdempotencyStore.java
+│   │   │       │   │   └── PostgresReservationStore.java
+│   │   │       │   ├── BookingResult.java
+│   │   │       │   ├── BookingService.java   CHANGED: findReservation, for the booking page
+│   │   │       │   ├── DateRange.java
+│   │   │       │   ├── Guest.java
+│   │   │       │   ├── IdempotencyStore.java
+│   │   │       │   ├── KeyClaim.java
+│   │   │       │   ├── OverlapRejectedException.java
+│   │   │       │   ├── Reservation.java
+│   │   │       │   ├── ReservationStatus.java
+│   │   │       │   └── ReservationStore.java
+│   │   │       ├── rooms/
+│   │   │       │   ├── internal/
+│   │   │       │   │   ├── InMemoryRoomCatalog.java
+│   │   │       │   │   └── PostgresRoomCatalog.java
+│   │   │       │   ├── Room.java
+│   │   │       │   └── RoomCatalog.java
+│   │   │       └── Main.java   CHANGED: a second connection pool, to the replica
+│   │   └── resources/
+│   │       └── application.properties
+│   └── test/
+│       └── java/
+│           └── hotelbooking/
+│               ├── ApiTests.java   CHANGED: four more tests, 26 -> 30
+│               ├── ArchitectureTests.java
+│               └── BookingServiceTests.java
+├── tools/
+│   ├── Burst.java
+│   ├── Measure.java
+│   └── RaceHttp.java
+├── docker-compose.yml   CHANGED: the replica
+└── pom.xml
+Go
+hotel-booking/   end of P12
+├── api/
+│   ├── api_test.go   CHANGED: four more tests, 10 -> 14
+│   ├── api.go   CHANGED: GET /reservations/{id}; reads go where the router says
+│   ├── cache.go
+│   ├── read_your_writes.go   NEW
+│   ├── retry.go
+│   └── stats.go
+├── db/
+│   ├── init.sql   CHANGED: the replication slot
+│   └── pg_hba.conf   NEW: lets the replica in
+├── docs/
+│   ├── requests/
+│   │   ├── ali-r7.json
+│   │   ├── maya-r7.json
+│   │   ├── maya-r8.json
+│   │   ├── nora-r7.json
+│   │   ├── nora-r8.json
+│   │   ├── omar-r7.json
+│   │   └── omar-r8.json
+│   ├── adr-001-modular-monolith.md
+│   ├── adr-002-cache-availability.md
+│   ├── adr-003-booking-concurrency.md
+│   ├── adr-004-notification-concurrency.md
+│   ├── adr-005-idempotent-booking.md
+│   ├── adr-006-read-replica.md   NEW: which reads may be a moment old
+│   ├── api-check.md
+│   ├── cache-experiment.md
+│   ├── capacity.md
+│   ├── contexts.md
+│   ├── design-notes.md
+│   ├── diagrams.drawio
+│   ├── interleaving.md
+│   ├── l04-notes.md
+│   ├── openapi.yaml   CHANGED: GET /reservations/{id}, 1.4.0
+│   ├── quality-scenarios.md
+│   ├── queue-trace.md
+│   ├── replica-lag.md   NEW: what you measured
+│   └── requirements.md
+├── notifications/
+│   ├── internal.go
+│   ├── notifications.go
+│   └── queue_test.go
+├── payments/
+│   ├── internal.go
+│   └── payments.go
+├── reservations/
+│   ├── booking_test.go
+│   ├── booking.go   CHANGED: FindReservation, for the booking page
+│   ├── domain.go
+│   ├── idempotency.go
+│   └── internal.go   CHANGED: the store also reads through a pool, with no transaction
+├── rooms/
+│   ├── internal.go
+│   └── rooms.go
+├── tools/
+│   ├── burst/
+│   │   └── main.go
+│   ├── measure/
+│   │   └── main.go
+│   └── race/
+│       └── main.go
+├── architecture_test.go
+├── docker-compose.yml   CHANGED: the replica
+├── go.mod
+├── go.sum
+└── main.go   CHANGED: a second connection pool, to the replica
+JavaScript
+hotel-booking/   end of P12
+├── db/
+│   ├── init.sql   CHANGED: the replication slot
+│   └── pg_hba.conf   NEW: lets the replica in
+├── docs/
+│   ├── requests/
+│   │   ├── ali-r7.json
+│   │   ├── maya-r7.json
+│   │   ├── maya-r8.json
+│   │   ├── nora-r7.json
+│   │   ├── nora-r8.json
+│   │   ├── omar-r7.json
+│   │   └── omar-r8.json
+│   ├── adr-001-modular-monolith.md
+│   ├── adr-002-cache-availability.md
+│   ├── adr-003-booking-concurrency.md
+│   ├── adr-004-notification-concurrency.md
+│   ├── adr-005-idempotent-booking.md
+│   ├── adr-006-read-replica.md   NEW: which reads may be a moment old
+│   ├── api-check.md
+│   ├── cache-experiment.md
+│   ├── capacity.md
+│   ├── contexts.md
+│   ├── design-notes.md
+│   ├── diagrams.drawio
+│   ├── interleaving.md
+│   ├── l04-notes.md
+│   ├── openapi.yaml   CHANGED: GET /reservations/{id}, 1.4.0
+│   ├── quality-scenarios.md
+│   ├── queue-trace.md
+│   ├── replica-lag.md   NEW: what you measured
+│   └── requirements.md
+├── src/
+│   ├── notifications/
+│   │   ├── internal/
+│   │   │   ├── email.js
+│   │   │   ├── queued.js
+│   │   │   └── sms.js
+│   │   └── index.js
+│   ├── payments/
+│   │   ├── internal/
+│   │   │   └── simulated.js
+│   │   └── index.js
+│   ├── reservations/
+│   │   ├── internal/
+│   │   │   ├── idempotency-store.js
+│   │   │   ├── postgres-idempotency-store.js
+│   │   │   ├── postgres-store.js
+│   │   │   └── store.js
+│   │   ├── booking.js   CHANGED: findReservation, for the booking page
+│   │   ├── domain.js
+│   │   ├── idempotency.js
+│   │   └── index.js
+│   ├── rooms/
+│   │   ├── internal/
+│   │   │   ├── catalog.js
+│   │   │   └── postgres-catalog.js
+│   │   └── index.js
+│   ├── api-cache.js
+│   ├── api-reads.js   NEW
+│   ├── api-retry.js
+│   └── api.js   CHANGED: GET /reservations/{id}; reads go where the router says
+├── test/
+│   ├── api.test.js   CHANGED: four more tests, 26 -> 30
+│   ├── architecture.test.js
+│   └── booking.test.js
+├── tools/
+│   ├── burst.js
+│   ├── measure.js
+│   └── race-http.js
+├── docker-compose.yml   CHANGED: the replica
+├── main.js   CHANGED: a second connection pool, to the replica
+├── package-lock.json
+└── package.json
+Dart
+hotel-booking/   end of P12
+├── bin/
+│   └── main.dart   CHANGED: a second connection pool, to the replica
+├── db/
+│   ├── init.sql   CHANGED: the replication slot
+│   └── pg_hba.conf   NEW: lets the replica in
+├── docs/
+│   ├── requests/
+│   │   ├── ali-r7.json
+│   │   ├── maya-r7.json
+│   │   ├── maya-r8.json
+│   │   ├── nora-r7.json
+│   │   ├── nora-r8.json
+│   │   ├── omar-r7.json
+│   │   └── omar-r8.json
+│   ├── adr-001-modular-monolith.md
+│   ├── adr-002-cache-availability.md
+│   ├── adr-003-booking-concurrency.md
+│   ├── adr-004-notification-concurrency.md
+│   ├── adr-005-idempotent-booking.md
+│   ├── adr-006-read-replica.md   NEW: which reads may be a moment old
+│   ├── api-check.md
+│   ├── cache-experiment.md
+│   ├── capacity.md
+│   ├── contexts.md
+│   ├── design-notes.md
+│   ├── diagrams.drawio
+│   ├── interleaving.md
+│   ├── l04-notes.md
+│   ├── openapi.yaml   CHANGED: GET /reservations/{id}, 1.4.0
+│   ├── quality-scenarios.md
+│   ├── queue-trace.md
+│   ├── replica-lag.md   NEW: what you measured
+│   └── requirements.md
+├── lib/
+│   ├── notifications/
+│   │   ├── src/
+│   │   │   ├── email.dart
+│   │   │   ├── queued.dart
+│   │   │   └── sms.dart
+│   │   └── notifications.dart
+│   ├── payments/
+│   │   ├── src/
+│   │   │   └── simulated.dart
+│   │   └── payments.dart
+│   ├── reservations/
+│   │   ├── src/
+│   │   │   ├── booking.dart   CHANGED: findReservation, for the booking page
+│   │   │   ├── domain.dart
+│   │   │   ├── idempotency_store.dart
+│   │   │   ├── idempotency.dart
+│   │   │   ├── postgres_idempotency_store.dart
+│   │   │   ├── postgres_store.dart
+│   │   │   └── store.dart
+│   │   └── reservations.dart
+│   ├── rooms/
+│   │   ├── src/
+│   │   │   ├── catalog.dart
+│   │   │   └── postgres_catalog.dart
+│   │   └── rooms.dart
+│   ├── api_cache.dart
+│   ├── api_reads.dart   NEW
+│   ├── api_retry.dart
+│   └── api.dart   CHANGED: GET /reservations/{id}; reads go where the router says
+├── test/
+│   ├── api_test.dart   CHANGED: four more tests, 26 -> 30
+│   ├── architecture_test.dart
+│   └── booking_service_test.dart
+├── tool/
+│   ├── burst.dart
+│   ├── measure.dart
+│   └── race_http.dart
+├── analysis_options.yaml
+├── docker-compose.yml   CHANGED: the replica
+└── pubspec.yaml
+Completed example: what your checks print
+Your checks
+C#
+Passed!  - Failed: 0, Passed: 30, Skipped: 0, Total: 30
+Python
+python -m unittest
+Ran 27 tests
+OK
+
+lint-imports
+Contracts: 3 kept, 0 broken.
+Java
+Tests run: 30, Failures: 0, Errors: 0, Skipped: 0
+Go
+go test ./...
+ok      hotelbooking                 (3 architecture tests)
+ok      hotelbooking/api             (14 API tests)
+ok      hotelbooking/notifications   (3 queue tests)
+ok      hotelbooking/reservations    (10 booking tests)
+JavaScript
+node --test
+ℹ tests 30
+ℹ pass 30
+ℹ fail 0
+Dart
+dart test
++30: All tests passed!
+What you can now say
+The hotel reads from two servers and writes to one, and you can say for every read which server answers it and how old its answer may be. A guest always sees her own change; everybody else may see the hotel a few milliseconds behind, and you measured how many.
+
+What comes next
+L06.3 is one transaction on two machines: booking a room and charging a card so that both happen or neither does. P12b builds it with a second PostgreSQL database - this time not a copy, but a different database that commits on its own.
+
+Your turn · save your work
+Run your full checks one last time and confirm everything is green.
+Check the primary is back to async and the replica is running: docker compose ps.
+Commit your work with the message P12: read replica and read-your-writes.
+Keep this folder: P12b starts from exactly what you have now.
+When you finish, you have: A committed project with a streaming replica, reads routed by the cookie, and six ADRs.
+
+Expanded explanation
