@@ -23,6 +23,8 @@ Expected:
 200
 ```
 
+✓ (my run, 2026-12-12: exactly this answer)
+
 ## 2. Maya books R7 for 12–14 Nov
 
 ```text
@@ -35,6 +37,8 @@ Expected:
 {"id":"R101","status":"Confirmed","notificationFailed":false}
 201
 ```
+
+✓ (my run, 2026-12-12: exactly this answer)
 
 ## 3. Omar asks for R7 for 13–15 Nov: the night of the 13th is Maya’s
 
@@ -49,6 +53,8 @@ Expected:
 409
 ```
 
+✓ (my run, 2026-12-12: exactly this answer)
+
 ## 4. Omar asks for R8 for 15–15 Nov: no night at all
 
 ```text
@@ -61,6 +67,8 @@ Expected:
 {"title":"InvalidDates","status":400,"detail":"checkOut must be after checkIn."}
 400
 ```
+
+✓ (my run, 2026-12-12: exactly this answer)
 
 ## 5. Search 12–14 Nov again: only R8 is free
 
@@ -75,6 +83,8 @@ Expected:
 200
 ```
 
+✓ (my run, 2026-12-12: exactly this answer)
+
 ## 6. Cancel R101
 
 ```text
@@ -86,6 +96,8 @@ Expected:
 ```text
 204
 ```
+
+✓ (my run, 2026-12-12: exactly this answer)
 
 ## 7. Cancel R101 a second time
 
@@ -99,6 +111,8 @@ Expected:
 {"title":"NotFound","status":404,"detail":"There is no confirmed reservation R101."}
 404
 ```
+
+✓ (my run, 2026-12-12: exactly this answer)
 
 ## Restart check: the booking survives
 
@@ -115,6 +129,8 @@ Expected:
 201
 ```
 
+✓ (my run, 2026-12-12: exactly this answer)
+
 ## 9. Stop the app (Ctrl+C in its terminal) and start it again
 
 ## 10. After the restart, search 12–14 Nov: R7 is still booked
@@ -130,4 +146,17 @@ Expected:
 200
 ```
 
+✓ (my run, 2026-12-12: exactly this answer)
+
 R7 is still booked after the restart: the reservation lives in PostgreSQL, not in the app's memory.
+
+## My run
+
+Checked on 2026-12-12 against a fresh PostgreSQL 18 in Docker (this laptop maps it to port 15432 because a native PostgreSQL owns 5432: `HOTEL_DB_PORT=15432 python main.py`). Seven ✓, the second booking R102 survived the app restart, and the reservations table holds two rows:
+
+```text
+  id  | guest_name |   guest_email    | room |  check_in  | check_out  |  status
+------+------------+------------------+------+------------+------------+-----------
+ R101 | Maya       | maya@example.com | R7   | 2026-11-12 | 2026-11-14 | Cancelled
+ R102 | Maya       | maya@example.com | R7   | 2026-11-12 | 2026-11-14 | Confirmed
+```

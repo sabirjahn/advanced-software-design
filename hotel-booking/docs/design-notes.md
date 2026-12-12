@@ -4,7 +4,7 @@
 Low-level design decides which classes the app has, what information each class keeps, which methods it has, and which class calls which. We decide this before writing code so that every rule, like "is the room free?", is written in one place only.
 
 ## Use cases
-Two actors use the app: the Guest (website) and the Receptionist (phone and walk-in guests). Both search, book and cancel; the receptionist also looks up bookings. Booking includes "check the room is free", which is where the core rule lives: one room, one night, at most one guest.
+Two actors use the app: the Guest (website) and the Receptionist (phone and walk-in guests). Both can search free rooms, book a room, view a booking and cancel a booking: 2 actors, 4 goals, 8 lines. When Nora phones the hotel, the actor is the receptionist, because the receptionist is the one using the app. Checking dates and saving are steps inside "Book a room", not goals of their own.
 
 ## Where the methods live
 - Cancel() lives in Reservation, because cancelling changes the reservation's own status.
@@ -13,8 +13,19 @@ Two actors use the app: the Guest (website) and the Receptionist (phone and walk
 ## Sequence and activity diagrams
 A booking has two decisions: are the dates valid, and does a Confirmed reservation share a night? Only if both pass do we create, save, send the email and answer Accepted. The check and the save are two separate steps, and another request can arrive between them.
 
-## The race: what went wrong
-Maya and Omar both book R7 for 12-14 Nov at the same moment. Both requests checked before either one saved, so both were Accepted (R101 and R102) and 2 Confirmed reservations share the same nights. The core rule is broken. Version 1 does not fix it on purpose; P09 does.
+## Activity traces
+- Omar, R7, 13–15 November (Maya has 12–14): first diamond, is check-out after check-in? Yes. Second diamond, does a Confirmed booking share a night? Yes, the 13th. The request ends at "Unavailable · save nothing".
+- Nora, R7, 14–16 November (Maya has 12–14): first diamond Yes. Second diamond No: Maya leaves on the 14th, so no night is shared. The request goes on: create R102, save it, send the confirmation, and ends at "Accepted R102".
+- Omar, R8, 15–15 November: first diamond, is check-out after check-in? No (15 is not after 15). The request ends at "InvalidDates · save nothing"; the second diamond is never reached.
+
+## Prediction
+Nora books R7 14–16 Nov: Accepted R102. Maya's stay ends on the 14th and the check-out day does not count, so no night is shared; R101 is Maya's, so Nora gets the next id, R102.
+Result after running: the program printed "Nora books R7 14-16 Nov: Accepted R102", as predicted.
+
+## The race
+Prediction: when Maya and Omar book R7 for 12–14 November at the same moment, R7 will have 2 Confirmed reservations.
+
+Maya and Omar both booked R7 for 12–14 Nov at the same moment, and both were Accepted (R101 and R102), so 2 Confirmed reservations share the same nights and rule R3 is broken. The problem appears between store.has_overlap(...) (the check) and store.save(...) (the act) in Reserve: both requests checked before either one saved, so each acted on an answer that was already out of date. Version 1 does not fix it on purpose; P09 does.
 
 # P04 design notes
 
@@ -27,12 +38,17 @@ Must stay the same:
 - The race demo: still "Double booking!" because refactoring does not fix bugs.
 
 ## What our code breaks
-- D: BookingService asked for the concrete ReservationStore and EmailSender, so a database or SMS meant editing BookingService.
-- S: all classes lived in one file.
-- O: adding SMS meant changing BookingService instead of adding a new class.
+- BookingService asks for exactly ReservationStore (D: dependency inversion). In P07 we would have to edit BookingService just to use a database.
+- BookingService asks for exactly EmailSender (D and O). Adding SMS meant changing BookingService instead of adding a new class, and there was no way to make the email fail in a test.
+- S: all classes lived in one file, so every change touched the same file.
 
 ## Target design
-BookingService depends only on two interfaces: IReservationStore and INotificationSender. InMemoryReservationStore, EmailNotificationSender, SmsNotificationSender and FakeNotificationSender implement them (see the draw.io page "Classes - after").
+BookingService depends only on two interfaces: ReservationStore and NotificationSender (Python protocols). InMemoryReservationStore, EmailNotificationSender, SmsNotificationSender and FakeNotificationSender implement them (see the draw.io page "Classes - after").
+
+## Proof
+- Tests: 6 passed after the refactoring (8 after Step 7: + R6 and SMS).
+- Demo: the same nine lines as in P03.
+- Race: still double-booked (Maya: Accepted R101, Omar: Accepted R102, 2 Confirmed).
 
 # P06 design notes
 
@@ -55,12 +71,44 @@ BookingService depends only on two interfaces: IReservationStore and INotificati
 3. Payments and Notifications do not depend on Reservations: the arrows point one way, so there is no dependency circle.
 
 ## Broken on purpose
-(Fill this in after you run Step 7 yourself.) Rule 1 failed: lint-imports said hotel_booking.reservations.booking is not allowed to import hotel_booking.notifications.internal.
+Rule 1 ("Reservations uses only the public contracts of other modules") failed when booking.py imported EmailNotificationSender: lint-imports said "hotel_booking.reservations is not allowed to import hotel_booking.notifications.internal: hotel_booking.reservations.booking -> hotel_booking.notifications.internal (l.2)" and reported 2 kept, 1 broken. After removing the line: 3 kept, 0 broken.
 
 ## After
 - Tests: 8 passing, plus 3 architecture contracts kept.
 - Demo: the same nine lines as before.
 - Race: still double-books R7.
+
+# P07 design notes
+
+## API decisions
+- Free rooms come in text order of the room number (R10 before R7), and "after" for the next page compares text too, so every client knows what the next page means.
+- Clients compare the error's title (Unavailable, InvalidDates, UnknownRoom, InvalidRequest, NotFound); detail is a sentence for people and may change.
+- The room type is not a fixed list in the contract: it is catalog data from the rooms table, such as Standard or Deluxe.
+
+## API tests
+- GET /rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14 → 200 with R7 Standard and R8 Deluxe, next null.
+- POST /reservations Maya R7 12–14 Nov → 201 {"id":"R101","status":"Confirmed","notificationFailed":false}; then Omar R7 13–15 Nov → 409 Unavailable.
+- POST /reservations Omar R8 15–15 Nov → 400 application/problem+json, title InvalidDates, "checkOut must be after checkIn."
+- DELETE /reservations/R101 → 204; the same DELETE again → 404 NotFound.
+
+## After
+- Checks: 15 green - 12 tests (8 behaviour + 4 API), then "Contracts: 3 kept, 0 broken".
+- The seven answers of docs/api-check.md: all seven ✓ against PostgreSQL in Docker (run on 2026-12-12).
+- Restart check: Maya's R102 was still booked after the app was stopped and started again; the reservations table holds R101 Cancelled and R102 Confirmed.
+
+# P08 design notes
+
+## Cache rule
+Booking never reads the cache: POST /reservations always checks PostgreSQL, and every successful booking or cancel raises availability:version so the next search builds a new key.
+
+## After
+- Checks: 17 green - 14 tests (8 behaviour + 6 API), then "Contracts: 3 kept, 0 broken".
+- Measurements (1,000 searches for 12–14 Nov): no cache 14.2 ms average, p95 20.4 ms, 2,000 database queries; cache-aside 7.8 ms average, p95 10.2 ms, 2 database queries and 999 hits.
+- Stale result: with invalidation switched off, the search right after Maya's booking still showed R7 free; with every booking and cancel raising availability:version it showed R8 only, and Omar got 409 both times, because booking never reads the cache.
+
+# P09 design notes
+
+The interleaving, the four repairs and their costs are in docs/interleaving.md; the decision is ADR-003 (docs/adr-003-booking-concurrency.md).
 
 # P10 design notes
 
@@ -105,3 +153,7 @@ It still cannot survive the process dying. The queue is in memory, so kill -9 lo
 - Step 1 ran on P12b's app before any P12c code; Steps 2 to 5 ran on the finished P12c app, each on fresh databases (`docker compose down -v`, then `up -d --wait`), with the local override that moves db and replica to 15432 and 15433.
 - Step 4: our docs/requests/nora-r8.json is R8 14-16 November (the course's is 20-22), so the overlapping INSERT used 15-17 November. It was refused by reservations_no_overlap all the same.
 - Step 5: the first live run left the clashes table empty - the unit of work rolled back the 409 together with the row it had written. `keeps_writes` in hotel_booking/api.py now marks an EditClash as an answer whose writes are committed; the in-memory API test could not see this, because a list has no rollback.
+
+# P13 design notes
+
+- Before the notification service can be released alone, both teams must first agree the note's contract: its fields (reservation id, guest email, room, check-in, check-out), their names and types, and that the booking team may not rename or remove one without asking - checked by a contract test on every release.
