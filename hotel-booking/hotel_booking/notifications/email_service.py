@@ -2,7 +2,7 @@
 """P12c Step 2: the email service - reads the notes the broker hands over, and sends each one's email once.
 
 The broker delivers at least once: a note the relay published twice arrives twice. The service writes the
-id of every note it acts on into the emails table, and a note id already there is skipped - so two
+id of every note it acts on into the notifications.emails table, and a note id already there is skipped - so two
 deliveries are one email, unless that record fails to commit after the email went out.
 """
 from __future__ import annotations
@@ -13,9 +13,8 @@ from typing import Protocol
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
+from hotel_booking.broker import Delivery, RedisStreamBroker, describe, reconnect_quietly
 from hotel_booking.notifications import NotificationSender
-from hotel_booking.notifications.broker import Delivery, RedisStreamBroker
-from hotel_booking.notifications.outbox import describe, reconnect_quietly
 
 
 class EmailLog(Protocol):
@@ -42,7 +41,7 @@ def handle(delivery: Delivery, emails: EmailLog, sender: NotificationSender) -> 
 
 
 class PostgresEmailLog:
-    """The emails table, on one transaction of the email service's own connection."""
+    """The notifications.emails table, on one transaction of the email service's own connection."""
 
     def __init__(self, session: Session) -> None:
         self._session = session
@@ -50,7 +49,7 @@ class PostgresEmailLog:
     def record(self, note_id: int, reservation_id: str) -> bool:
         # The primary key answers: a row comes back only if this note id was not there yet.
         row = self._session.execute(
-            text("INSERT INTO emails (note_id, reservation_id) VALUES (:note, :reservation)"
+            text("INSERT INTO notifications.emails (note_id, reservation_id) VALUES (:note, :reservation)"
                  " ON CONFLICT (note_id) DO NOTHING RETURNING note_id"),
             {"note": note_id, "reservation": reservation_id}).first()
         return row is not None

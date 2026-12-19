@@ -1,7 +1,8 @@
-"""Notifications: telling guests what happened. Public contract: Confirmation, NotificationSender
-and the four counters a queued sender publishes."""
+"""Notifications: telling guests what happened. Public contract: Confirmation, NotificationSender,
+the Note that crosses the broker and the four counters a queued sender publishes."""
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import date
 from typing import Protocol
@@ -15,6 +16,21 @@ class Confirmation:
     room_number: str
     check_in: date
     check_out: date
+
+
+@dataclass(frozen=True)
+class Note:
+    """One row of the outbox, as it crosses the broker: somebody must be told something. payload is the JSON as the outbox keeps it."""
+    id: int
+    event: str
+    reservation_id: str
+    payload: str
+
+    def confirmation(self) -> Confirmation:
+        """Notifications' own message, read back from the payload."""
+        fields = json.loads(self.payload)
+        return Confirmation(fields["reservationId"], fields["guestEmail"], fields["room"],
+                            date.fromisoformat(fields["checkIn"]), date.fromisoformat(fields["checkOut"]))
 
 
 class NotificationSender(Protocol):

@@ -6,9 +6,10 @@ Run them with the other tests from the hotel-booking folder:  python -m unittest
 """
 import unittest
 
-from hotel_booking.notifications.broker import Delivery
+from hotel_booking.broker import Delivery
+from hotel_booking.notifications import Note
 from hotel_booking.notifications.email_service import handle
-from hotel_booking.notifications.outbox import CONFIRMED_EVENT, Note, relay_one
+from hotel_booking.reservations.outbox import CONFIRMED_EVENT, relay_one
 
 # As PostgreSQL writes a jsonb value back: keys in its own order, a space after each colon and comma.
 PAYLOAD = ('{"room": "R7", "checkIn": "2026-11-12", "checkOut": "2026-11-14", '

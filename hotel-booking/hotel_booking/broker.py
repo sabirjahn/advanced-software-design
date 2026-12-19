@@ -1,23 +1,36 @@
-# hotel_booking/notifications/broker.py
+# hotel_booking/broker.py
 """P12c Step 2: the message broker - Redis Streams, on the broker service in docker-compose.yml.
 
 A stream is a log with acknowledgements. Every note published stays in it; a reader is handed the
 notes it has not been handed yet; and a note handed over but never acknowledged is handed back when
 the same reader asks again from the start - which is what saves an email whose reader was killed.
+
+P14: shared by both sides of the line - the booking's relay publishes, the email service reads.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Protocol
 
 from redis import Redis
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+from sqlalchemy.exc import DBAPIError
 
-from hotel_booking.notifications.outbox import Note
+from hotel_booking.notifications import Note
 
 STREAM = "notes"
 GROUP = "email"     # one group per kind of reader; today the email service is the only one
 CONSUMER = "hotel"  # a fixed name: after a restart this reader is handed back what it never acknowledged
+
+# SQLSTATE classes that mean the database could not be reached: 08 connection exception, 57 operator
+# intervention (shutting down, starting up). The same rule as the card company's.
+UNREACHABLE_CLASSES = ("08", "57")
+
+
+class Reconnects(Protocol):
+    def reconnect(self) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -71,3 +84,24 @@ class RedisStreamBroker:
             self._redis.close()
         finally:
             self._redis = self._connect()
+
+
+def describe(error: Exception) -> str:
+    """One line for the log: which side did not answer, or the error itself."""
+    if isinstance(error, (RedisConnectionError, RedisTimeoutError)):
+        return "the broker did not answer"
+    if isinstance(error, DBAPIError):
+        state = getattr(error.orig, "sqlstate", None)
+        if state is None or state[:2] in UNREACHABLE_CLASSES:
+            return "the hotel database did not answer"
+        return " ".join(str(error.orig).split())
+    return " ".join(f"{type(error).__name__}: {error}".split())
+
+
+def reconnect_quietly(broker: Reconnects) -> None:
+    """Drops the broker connection after an error. A broker that is still down fails here too; the loop
+    tries again in a second either way."""
+    try:
+        broker.reconnect()
+    except Exception:
+        pass

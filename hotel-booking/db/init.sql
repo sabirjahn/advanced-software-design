@@ -77,7 +77,9 @@ CREATE TABLE outbox (
 );
 
 -- P12c Step 2: every note the email service has acted on. A note id already here is not emailed again.
-CREATE TABLE emails (
+-- P14: in Notifications' own schema, so the line shows in the database too.
+CREATE SCHEMA notifications;
+CREATE TABLE notifications.emails (
     note_id        bigint      PRIMARY KEY,
     reservation_id text        NOT NULL,
     sent_at        timestamptz NOT NULL DEFAULT now()
