@@ -1,47 +1,28 @@
-# hotel_booking/notifications/outbox.py
+# hotel_booking/reservations/outbox.py
 """P12c Step 2: the transactional outbox, and the relay that empties it.
 
 The fact "an email is owed" is a row in the outbox, written in the booking's own transaction, so it is
 exactly as durable as the booking. The relay - a loop in the app, on its own connections - publishes
 each unsent note to the broker first, and only then marks it sent.
+
+P14: this is the booking's code - it writes and reads the booking's outbox table - so it lives in
+Reservations. What it shares with Notifications is the Note and the broker client.
 """
 from __future__ import annotations
 
 import json
 import threading
 from dataclasses import dataclass
-from datetime import date
 from typing import Callable, Protocol
 
-from redis.exceptions import ConnectionError as RedisConnectionError
-from redis.exceptions import TimeoutError as RedisTimeoutError
 from sqlalchemy import Engine, text
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from hotel_booking.notifications import Confirmation
+from hotel_booking.broker import describe, reconnect_quietly
+from hotel_booking.notifications import Confirmation, Note
 
 # The one kind of note today: a booking was confirmed, so its guest must be told.
 CONFIRMED_EVENT = "BookingConfirmed"
-
-# SQLSTATE classes that mean the database could not be reached: 08 connection exception, 57 operator
-# intervention (shutting down, starting up). The same rule as the card company's.
-UNREACHABLE_CLASSES = ("08", "57")
-
-
-@dataclass(frozen=True)
-class Note:
-    """One row of the outbox: somebody must be told something. payload is the JSON as the outbox keeps it."""
-    id: int
-    event: str
-    reservation_id: str
-    payload: str
-
-    def confirmation(self) -> Confirmation:
-        """Notifications' own message, read back from the payload."""
-        fields = json.loads(self.payload)
-        return Confirmation(fields["reservationId"], fields["guestEmail"], fields["room"],
-                            date.fromisoformat(fields["checkIn"]), date.fromisoformat(fields["checkOut"]))
 
 
 class OutboxNotificationSender:
@@ -159,24 +140,3 @@ class OutboxRelay:
                 failing = False
             if not published:
                 self._stopping.wait(0.2)  # nothing to send; after a note, look again at once
-
-
-def describe(error: Exception) -> str:
-    """One line for the log: which side did not answer, or the error itself."""
-    if isinstance(error, (RedisConnectionError, RedisTimeoutError)):
-        return "the broker did not answer"
-    if isinstance(error, DBAPIError):
-        state = getattr(error.orig, "sqlstate", None)
-        if state is None or state[:2] in UNREACHABLE_CLASSES:
-            return "the hotel database did not answer"
-        return " ".join(str(error.orig).split())
-    return " ".join(f"{type(error).__name__}: {error}".split())
-
-
-def reconnect_quietly(broker: Publisher) -> None:
-    """Drops the broker connection after an error. A broker that is still down fails here too; the loop
-    tries again in a second either way."""
-    try:
-        broker.reconnect()
-    except Exception:
-        pass

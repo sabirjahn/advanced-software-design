@@ -45,16 +45,16 @@ from hotel_booking.api import CountingReservationStore, Stats, create_app, keeps
 from hotel_booking.api_cache import AvailabilityCache, RedisKeyValueStore
 from hotel_booking.api_reads import ReadAnswer, ReadFrom, ReadYourWrites
 from hotel_booking.api_saga import BookingSaga, HotelWork, InMemorySagaLog, PostgresSagaLog, SagaAnswer
+from hotel_booking.broker import RedisStreamBroker
 from hotel_booking.notifications import NotificationCounts, NotificationSender
-from hotel_booking.notifications.broker import RedisStreamBroker
 from hotel_booking.notifications.email_service import EmailService
 from hotel_booking.notifications.internal import EmailNotificationSender
-from hotel_booking.notifications.outbox import OutboxNotificationSender, OutboxRelay
 from hotel_booking.payments.internal import STARTING_BALANCES, InMemoryCardCompany, PostgresCardCompany
 from hotel_booking.reservations import BookingService, DateRange, Guest, IdempotencyStore
 from hotel_booking.reservations.internal import (
     InMemoryIdempotencyStore, InMemoryReservationStore, PostgresIdempotencyStore, PostgresReservationStore,
 )
+from hotel_booking.reservations.outbox import OutboxNotificationSender, OutboxRelay
 from hotel_booking.rooms import Room
 from hotel_booking.rooms.internal import InMemoryFrontDesk, InMemoryRoomCatalog, PostgresFrontDesk, PostgresRoomCatalog
 

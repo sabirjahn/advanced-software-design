@@ -10,7 +10,7 @@ P12c: there is no queue to measure any more. A confirmation is a row in the outb
 commit, so a slow mail server can neither slow a booking down nor make one be refused: start the app
 with HOTEL_EMAIL_SECONDS=1 and all 30 are still accepted at full speed, while the email service works
 through the notes behind them. The four notification counters on GET /stats stay 0; count the emails
-in the database instead:  SELECT count(*) FROM emails;
+in the database instead:  SELECT count(*) FROM notifications.emails;
 """
 from __future__ import annotations
 
